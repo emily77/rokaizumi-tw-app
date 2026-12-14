@@ -106,6 +106,7 @@ const SHIP_OLD_ORDERS_MIGRATION = "2026-11-13-ship-orders-before-today";
 const ROMND_FAUX_LASH_MIGRATION = "2026-11-16-romnd-faux-lash-name";
 const DONKI_WEEKLY_DELIST_MIGRATION = "2026-11-23-donki-weekly-delist";
 const DONKI_CYCLE1_DELIST_MIGRATION = "2026-12-01-donki-cycle1-delist";
+const DONKI_XMAS_TEXT_FIXES_MIGRATION = "2026-12-14-donki-xmas-text-fixes";
 // 2026-11-12 唐吉訶德商品圖換成官方／原廠圖：新圖放在 -v2 檔名（舊網址
 // 有 7 天快取，同名覆寫客人短期內還是看到舊的傳單裁圖），這裡把資料庫
 // 兩層的 image 從舊路徑換到 -v2；目前值不等於舊路徑就不動（後台若已
@@ -2153,6 +2154,183 @@ async function runShopMigrations(db: Pool) {
         await conn.execute(
           "UPDATE line_shop_products SET active=FALSE WHERE id IN ('DON-13-001','DON-13-002','DON-13-003','DON-13-004','DON-13-005','DON-13-006','DON-13-007','DON-13-008','DON-13-009','DON-13-010','DON-13-011','DON-13-012','DON-13-013','DON-13-014','DON-13-018','DON-13-019','DON-13-020','DON-13-021','DON-13-022','DON-13-023','DON-ES-001','DON-ES-002','DON-ES-003','DON-ES-004','DON-ES-005','DON-ES-006','DON-ES-007','DON-ES-008','DON-ES-009','DON-ES-010','DON-ES-011','DON-ES-012','DON-ES-013','DON-ES-014','DON-ES-015')"
         );
+      }
+    );
+
+    // 2026-12-14 唐吉訶德 1201 聖誕目錄文字更正：12/03 上架時誤讀
+    // 原圖小字，12/14 逐項放大核對並經羅核准。只更新下列 26 件的
+    // 受影響文字欄位；價格、庫存、期限、圖片與分類不動。data_json
+    // 直接套用，admin_json 僅在已有同欄位時同步，避免後台覆寫蓋回
+    // 舊值，也不洗掉其他後台設定。seed catalog 已同步。
+    await onceWithLock(
+      conn,
+      "line_shop_donki_xmas_text_fixes_2026_12_14",
+      DONKI_XMAS_TEXT_FIXES_MIGRATION,
+      async () => {
+        const fixes: Record<string, Record<string, string>> =
+        {
+          "DON-13-024": {
+            "name": "BRiOSS｜Charm Lift 美容儀 BR-CA01",
+            "jp": "BRiOSS チャームリフト BR-CA01A／BR-CA01C／BR-CA01P",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。BRiOSS Charm Lift 美容儀，一台從臉部到身體全方位護理，有藍、象牙白、粉紅 3 色可選。下單後會以 LINE 與您確認想要的款式／顏色；若指定款式售完，會先與您確認再出貨。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-026": {
+            "name": "BRAUN 百靈｜Series 7 電鬍刀（附自動清洗座）73-S85010CC",
+            "jp": "BRAUN シリーズ7 自動洗浄器付きモデル 73-S85010CC",
+            "spec": "73-S85010CC"
+          },
+          "DON-13-031": {
+            "name": "KINUJO 絹女｜捲髮器 KC26N／KC32N／KC38N",
+            "jp": "KINUJO 絹女 カールアイロン KC26N／KC32N／KC38N"
+          },
+          "DON-13-032": {
+            "name": "KINUJO 絹女｜無線直髮夾 LuxeJewel LX001",
+            "jp": "KINUJO コードレスアイロン LuxeJewel LX001",
+            "spec": "LX001",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。KINUJO 無線直髮夾 LuxeJewel LX001，充電式無線設計，外出補妝造型方便。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-034": {
+            "jp": "KINUJO 2wayアイロン 2W01 26mm／2W02 32mm"
+          },
+          "DON-13-036": {
+            "name": "KOIZUMI 小泉｜BLDC 高速負離子吹風機 KHDB200",
+            "jp": "KOIZUMI BLDCハイスピード マイナスイオンドライヤー KHDB200PC／KHDB200PH／KHDB200PP",
+            "spec": "KHDB200PC／KHDB200PH／KHDB200PP",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。KOIZUMI BLDC 高速負離子吹風機 KHDB200，輕量好握，有 KHDB200PC、KHDB200PH、KHDB200PP 可選。下單後會以 LINE 與您確認想要的款式／顏色；若指定款式售完，會先與您確認再出貨。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-037": {
+            "name": "KOIZUMI 小泉｜BLDC 高速吹風機 KHDM700",
+            "jp": "KOIZUMI BLDCハイスピードドライヤー KHDM700A／KHDM700P",
+            "spec": "KHDM700A／KHDM700P",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。KOIZUMI BLDC 高速吹風機 KHDM700，大風量快速吹乾。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-038": {
+            "name": "KOIZUMI 小泉｜Salon Sense 離子平衡吹風機 KHDB400",
+            "jp": "KOIZUMI サロンセンス イオンバランスドライヤー KHDB400PC／KHDB400PK",
+            "spec": "KHDB400PC／KHDB400PK",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。KOIZUMI Salon Sense 離子平衡吹風機 KHDB400，正負離子平衡，吹出柔順光澤。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-039": {
+            "name": "MiCOLA｜快速離子吹風機 HDR-M301",
+            "jp": "MiCOLA クイックイオンドライヤー HDR-M301-H／HDR-M301-V",
+            "spec": "HDR-M301-H／HDR-M301-V",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。MiCOLA 快速離子吹風機 HDR-M301，強風速乾，對髮質溫和。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-040": {
+            "name": "SALONIA｜Smooth Shine 智慧吹風機 SAL25120",
+            "jp": "サロニア スムースシャイン スマートドライヤー SAL25120GR／SAL25120AW",
+            "spec": "SAL25120GR／SAL25120AW",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。SALONIA Smooth Shine 智慧吹風機，3WAY 使用方式，短時間吹出柔亮秀髮。每人限購 1 件。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-041": {
+            "name": "KOIZUMI 小泉｜負離子無線直髮夾 KHS8670K",
+            "jp": "KOIZUMI マイナスイオン コードレス アイロン KHS8670K",
+            "spec": "KHS8670K",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。KOIZUMI 負離子無線直髮夾 KHS8670K，充電式無線設計，在家外出都好用。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-042": {
+            "jp": "mod's hair スタイリッシュ カーリングアイロン38mm MHI-3847-MG",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。mod's hair 捲髮器 38mm，矽膠塗層捲筒，打造自然大波浪捲度。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-044": {
+            "name": "KOIZUMI 小泉｜USB 充電式 5 枚刃電鬍刀 KMC0800",
+            "jp": "KOIZUMI USB充電式 5枚刃シェーバー KMC0800H／KMC0800S",
+            "spec": "KMC0800H／KMC0800S",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。KOIZUMI USB 充電式 5 枚刃電鬍刀 KMC0800，高速馬達，深剃乾淨。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-045": {
+            "name": "アピックス BEAUM｜6 枚刃電鬍刀 ASV-B06",
+            "jp": "アピックス 6枚刃シェーバー BEAUM ASV-B06",
+            "spec": "ASV-B06",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。アピックス BEAUM 6 枚刃電鬍刀 ASV-B06，小巧機身，隨時保持清爽。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-046": {
+            "name": "IZUMI｜修容電鬍刀 IZF-VD45R-K",
+            "jp": "IZUMI グルーミングシェーバー IZF-VD45R-K",
+            "spec": "IZF-VD45R-K",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。IZUMI 修容電鬍刀 IZF-VD45R-K，日本製刀頭，修整鬍鬚俐落乾淨。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-047": {
+            "name": "Laifen｜二重振動式電動牙刷",
+            "jp": "Laifen 二重振動式電動牙刷 LFTB01SEP／LFTB01SEW",
+            "spec": "LFTB01SEP／LFTB01SEW",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。Laifen 二重振動式電動牙刷。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-048": {
+            "name": "BRAUN 百靈｜Oral-B io2 電動牙刷 IOS21C90FG",
+            "jp": "BRAUN オーラルB io2 IOS21C90FG",
+            "spec": "IOS21C90FG"
+          },
+          "DON-13-050": {
+            "name": "PPIT｜聖誕老人服裝 5 件組",
+            "jp": "PPIT サンタクロース 5点セット",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。PPIT 聖誕老人服裝 5 件組：上衣、褲子、帽子、鬍子、腰帶，聖誕派對一次到位。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-051": {
+            "name": "イトウ｜蓄熱式湯婆子｜羊／兔／貓造型",
+            "jp": "イトウ 蓄熱式湯たんぽ HDL-AHW-001S／001R／001C",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。蓄熱式湯婆子，蓄熱時間 7～15 分、連續使用 6 小時，有羊、兔、貓 3 款造型可選，冬天抱著溫暖又療癒。下單後會以 LINE 與您確認想要的款式／顏色；若指定款式售完，會先與您確認再出貨。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-052": {
+            "name": "KNOT｜雙麥克風卡拉OK喇叭 KKM-S0512",
+            "jp": "KNOT ツインマイク KARAOKEスピーカー KKM-S0512-WH／KKM-S0512-BK",
+            "spec": "KKM-S0512-WH 白／KKM-S0512-BK 黑"
+          },
+          "DON-13-053": {
+            "name": "MIATONE｜MagBoom Mini 防水藍牙喇叭 C03",
+            "jp": "MIATONE MagBoom Mini C03(BK)／C03(Si)",
+            "spec": "C03(BK) 黑／C03(Si) 銀（2 色）；90g；防水機能",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。MIATONE MagBoom Mini 防水藍牙喇叭，磁吸設計、防水機能，90g 輕巧好帶，有黑、銀 2 色可選。下單後會以 LINE 與您確認想要的款式／顏色；若指定款式售完，會先與您確認再出貨。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-054": {
+            "name": "MIATONE｜MagPop 磁吸藍牙小喇叭 C02",
+            "jp": "MIATONE MagPop C02(WH)／C02(PL)／C02(PK)",
+            "spec": "C02（白／紫／粉 3 色）；約 74g"
+          },
+          "DON-13-060": {
+            "spec": "Nintendo Switch 2 軟體",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。《ぽこあ ポケモン》Nintendo Switch 2 軟體。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-063": {
+            "jp": "ANKER Soundcore P42i D1205N11／D1205N21／D1205N31／D1205NQ1",
+            "spec": "4 色（黑／米白／海軍藍／紫）",
+            "desc": "特價至 2026/12/25（五）止，結束即下架；建議 12/23 前下單，確保特價期間內為您採買。ANKER Soundcore P42i 真無線耳機，長續航與高音質兼備，有 4 色可選。下單後會以 LINE 與您確認想要的款式／顏色；若指定款式售完，會先與您確認再出貨。此為唐吉訶德「1201号家電 クリスマスカタログ」傳單商品，原則為訂購制（お取り寄せ），接單後至十三店／江坂店採買，採買時間較長，數量有限；規格與使用方式請以包裝標示為準。"
+          },
+          "DON-13-064": {
+            "jp": "ANKER Soundcore Liberty 5 A3957N11／N21／N31／N51／NB1"
+          },
+          "DON-13-065": {
+            "jp": "ANKER Soundcore Space One A3035011／A3035021／A3035031"
+          }
+        };
+        for (const [id, fields] of Object.entries(fixes)) {
+          const [rows] = await conn.query<RowDataPacket[]>(
+            "SELECT data_json,admin_json FROM line_shop_products WHERE id=?",
+            [id]
+          );
+          const row = rows[0];
+          if (!row) continue;
+          const stored = parsed<Record<string, unknown>>(row.data_json);
+          await conn.execute(
+            "UPDATE line_shop_products SET data_json=? WHERE id=?",
+            [JSON.stringify({ ...stored, ...fields }), id]
+          );
+          if (row.admin_json) {
+            const admin = parsed<Record<string, unknown>>(row.admin_json);
+            let changed = false;
+            for (const [field, value] of Object.entries(fields)) {
+              if (field in admin && admin[field] !== value) {
+                admin[field] = value;
+                changed = true;
+              }
+            }
+            if (changed)
+              await conn.execute(
+                "UPDATE line_shop_products SET admin_json=? WHERE id=?",
+                [JSON.stringify(admin), id]
+              );
+          }
+        }
       }
     );
   } finally {
