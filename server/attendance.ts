@@ -193,10 +193,23 @@ async function ensureTables(db: mysql.Pool) {
   // 既有資料表（補登功能上線前建立的）補上 manual / note 欄位；重複欄位錯誤忽略。
   try { await db.query("ALTER TABLE attendance_records ADD COLUMN manual TINYINT(1) NOT NULL DEFAULT 0"); } catch { /* 已存在 */ }
   try { await db.query("ALTER TABLE attendance_records ADD COLUMN note VARCHAR(255) NULL"); } catch { /* 已存在 */ }
+  // 訂正紀錄表：保存每次訂正前的原始紀錄，訂正不抹除歷史。
+  await db.query("CREATE TABLE IF NOT EXISTS attendance_corrections (id VARCHAR(36) PRIMARY KEY, employee_id VARCHAR(36) NOT NULL, date VARCHAR(10) NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, reason VARCHAR(255) NOT NULL, created_at_ms BIGINT NOT NULL, INDEX idx_attendance_corrections_employee (employee_id), INDEX idx_attendance_corrections_at (created_at_ms))");
 }
 
+export type CorrectionLog = {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  date: string;
+  before: { type: AttendanceType; time: string; manual: boolean; note?: string }[];
+  after: { in: string; out: string; breakStart?: string; breakEnd?: string } | null;
+  reason: string;
+  createdAtMs: number;
+};
+
 // 本地測試用 JSON 檔後備（正式環境有 DATABASE_URL，不會使用）
-type FileData = { employees: Employee[]; records: AttendanceRecord[] };
+type FileData = { employees: Employee[]; records: AttendanceRecord[]; corrections?: CorrectionLog[] };
 function filePath(): string {
   return process.env.ATTENDANCE_DATA_FILE || path.join(process.cwd(), "data", "attendance.json");
 }
@@ -204,9 +217,9 @@ function readFileData(): FileData {
   try {
     const raw = fs.readFileSync(filePath(), "utf8");
     const parsed = JSON.parse(raw) as FileData;
-    return { employees: parsed.employees ?? [], records: parsed.records ?? [] };
+    return { employees: parsed.employees ?? [], records: parsed.records ?? [], corrections: parsed.corrections ?? [] };
   } catch {
-    return { employees: [], records: [] };
+    return { employees: [], records: [], corrections: [] };
   }
 }
 function writeFileData(data: FileData) {
@@ -258,6 +271,80 @@ async function setEmployeeActive(id: string, active: boolean): Promise<boolean> 
   employee.active = active;
   writeFileData(data);
   return true;
+}
+
+async function setEmployeePin(id: string, pinHash: string): Promise<boolean> {
+  const db = database();
+  if (db) {
+    await ensureTables(db);
+    const [result] = await db.execute<mysql.ResultSetHeader>("UPDATE attendance_employees SET pin_hash = ? WHERE id = ?", [pinHash, id]);
+    return result.affectedRows > 0;
+  }
+  const data = readFileData();
+  const employee = data.employees.find(e => e.id === id);
+  if (!employee) return false;
+  employee.pinHash = pinHash;
+  writeFileData(data);
+  return true;
+}
+
+async function deleteDayRecords(employeeId: string, date: string): Promise<AttendanceRecord[]> {
+  const startMs = jstWallToMs(date, "00:00");
+  const endMs = startMs + 24 * 60 * 60 * 1000;
+  const existing = (await listRecords({ startMs, endMs })).filter(r => r.employeeId === employeeId);
+  if (existing.length === 0) return [];
+  const db = database();
+  if (db) {
+    await ensureTables(db);
+    await db.execute("DELETE FROM attendance_records WHERE employee_id = ? AND at_ms >= ? AND at_ms < ?", [employeeId, startMs, endMs]);
+    return existing;
+  }
+  const data = readFileData();
+  data.records = data.records.filter(r => !(r.employeeId === employeeId && r.atMs >= startMs && r.atMs < endMs));
+  writeFileData(data);
+  return existing;
+}
+
+async function addCorrectionLog(log: CorrectionLog): Promise<void> {
+  const db = database();
+  if (db) {
+    await ensureTables(db);
+    await db.execute(
+      "INSERT INTO attendance_corrections (id, employee_id, date, before_json, after_json, reason, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [log.id, log.employeeId, log.date, JSON.stringify(log.before), JSON.stringify(log.after), log.reason, log.createdAtMs]
+    );
+    return;
+  }
+  const data = readFileData();
+  data.corrections = [...(data.corrections ?? []), log];
+  writeFileData(data);
+}
+
+async function listCorrectionLogs(month?: string): Promise<CorrectionLog[]> {
+  const employees = await listEmployees(false);
+  const names = new Map(employees.map(e => [e.id, e.name]));
+  const db = database();
+  if (db) {
+    await ensureTables(db);
+    const [rows] = month
+      ? await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, date, before_json, after_json, reason, created_at_ms FROM attendance_corrections WHERE date LIKE ? ORDER BY created_at_ms DESC LIMIT 500", [`${month}%`])
+      : await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, date, before_json, after_json, reason, created_at_ms FROM attendance_corrections ORDER BY created_at_ms DESC LIMIT 500");
+    return rows.map(r => ({
+      id: String(r.id),
+      employeeId: String(r.employee_id),
+      employeeName: names.get(String(r.employee_id)) ?? "",
+      date: String(r.date),
+      before: JSON.parse(String(r.before_json)) as CorrectionLog["before"],
+      after: JSON.parse(String(r.after_json)) as CorrectionLog["after"],
+      reason: String(r.reason),
+      createdAtMs: Number(r.created_at_ms),
+    }));
+  }
+  return (readFileData().corrections ?? [])
+    .filter(c => !month || c.date.startsWith(month))
+    .map(c => ({ ...c, employeeName: names.get(c.employeeId) ?? c.employeeName }))
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .slice(0, 500);
 }
 
 async function addRecord(employeeId: string, type: AttendanceType, atMs: number, opts?: { manual?: boolean; note?: string }): Promise<AttendanceRecord> {
@@ -466,6 +553,19 @@ router.post("/employees/:id/active", async (req, res) => {
   return res.json({ ok: true, active });
 });
 
+// 管理員重設員工 PIN（PIN 只存雜湊，忘記時只能重設，不能查回原 PIN）
+router.post("/employees/:id/pin", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!sameOrigin(req)) return res.status(403).json({ error: "Invalid request." });
+  if (!(await requireAdmin(req))) return res.status(401).json({ error: "Please sign in as an administrator." });
+  const pin = req.body?.pin;
+  if (!validPinFormat(pin)) return res.status(400).json({ error: "PIN 必須是 4 到 8 位數字。" });
+  const ok = await setEmployeePin(req.params.id, hashPin(pin));
+  if (!ok) return res.status(404).json({ error: "Employee not found." });
+  attempts.delete(req.params.id);
+  return res.json({ ok: true });
+});
+
 // ---------- 管理員補登（事後補紀錄，全部標記 manual） ----------
 // 補登是「把實際發生過的出勤事後補進系統」，不是即時打卡：紀錄會永久標記為
 // 補登並附補登備註，列印／CSV 都看得出區別。只能補已經過去的時間。
@@ -579,6 +679,77 @@ router.post("/manual-batch", async (req, res) => {
   } catch (error) {
     console.error("Could not create manual attendance batch", error);
     return res.status(503).json({ error: "批量補登失敗，請再試一次。" });
+  }
+});
+
+// ---------- 管理員訂正（修正錯誤紀錄，原始紀錄保留在訂正紀錄表） ----------
+// 訂正與補登不同：補登只能補沒有紀錄的日子；訂正是把錯誤的既有紀錄換成
+// 依實際出勤事實確認過的內容。訂正前的原始紀錄完整保存在訂正紀錄表，
+// 訂正後的新紀錄標記 manual 並附訂正理由，歷史不會被抹除。
+router.post("/correct-days", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!sameOrigin(req)) return res.status(403).json({ error: "Invalid request." });
+  if (!(await requireAdmin(req))) return res.status(401).json({ error: "Please sign in as an administrator." });
+  const employeeId = field(req.body?.employeeId, 64);
+  if (!employeeId) return res.status(400).json({ error: "請選擇員工。" });
+  const employee = await findEmployee(employeeId);
+  if (!employee) return res.status(404).json({ error: "找不到這位員工。" });
+  const reason = field(req.body?.reason, 200);
+  if (!reason) return res.status(400).json({ error: "請填寫訂正理由（會保存在訂正紀錄中）。" });
+  const daysRaw = req.body?.days;
+  if (!Array.isArray(daysRaw) || daysRaw.length === 0 || daysRaw.length > 200) {
+    return res.status(400).json({ error: "請提供 1 到 200 天的訂正內容。" });
+  }
+  const days: ManualDay[] = [];
+  for (const raw of daysRaw) {
+    const parsed = parseManualDay((raw ?? {}) as Record<string, unknown>);
+    if ("error" in parsed) return res.status(400).json({ error: `${(raw as Record<string, unknown>)?.date ?? ""} ${parsed.error}` });
+    days.push({ ...parsed.day, note: reason });
+  }
+  const seen = new Set<string>();
+  for (const day of days) {
+    if (seen.has(day.date)) return res.status(400).json({ error: `${day.date} 重複出現在訂正清單中。` });
+    seen.add(day.date);
+  }
+  try {
+    const results: { date: string; before: CorrectionLog["before"]; after: CorrectionLog["after"] }[] = [];
+    for (const day of days) {
+      const removed = await deleteDayRecords(employeeId, day.date);
+      const before: CorrectionLog["before"] = [...removed]
+        .sort((a, b) => a.atMs - b.atMs)
+        .map(r => ({ type: r.type, time: jstTimeString(r.atMs), manual: Boolean(r.manual), note: r.note }));
+      await createManualDay(employeeId, day);
+      const after: CorrectionLog["after"] = { in: day.in, out: day.out, breakStart: day.breakStart, breakEnd: day.breakEnd };
+      await addCorrectionLog({ id: randomUUID(), employeeId, employeeName: employee.name, date: day.date, before, after, reason, createdAtMs: Date.now() });
+      results.push({ date: day.date, before, after });
+    }
+    return res.json({ ok: true, correctedDays: results.length, results });
+  } catch (error) {
+    console.error("Could not correct attendance days", error);
+    return res.status(503).json({ error: "訂正失敗，請再試一次。" });
+  }
+});
+
+router.get("/corrections", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!(await requireAdmin(req))) return res.status(401).json({ error: "Please sign in as an administrator." });
+  const month = typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month) ? req.query.month : undefined;
+  try {
+    const corrections = await listCorrectionLogs(month);
+    return res.json({
+      corrections: corrections.map(c => ({
+        id: c.id,
+        employeeName: c.employeeName,
+        date: c.date,
+        before: c.before,
+        after: c.after,
+        reason: c.reason,
+        correctedAt: `${jstDateString(c.createdAtMs)} ${jstTimeString(c.createdAtMs)}`,
+      })),
+    });
+  } catch (error) {
+    console.error("Could not list attendance corrections", error);
+    return res.status(503).json({ error: "無法讀取訂正紀錄。" });
   }
 });
 
