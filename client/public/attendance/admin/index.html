@@ -111,6 +111,24 @@ ul.plain li{padding:8px 0;border-bottom:1px solid #e8ddda;display:flex;justify-c
 </form>
 </section>
 
+<section class="card no-print">
+<h2>訂正出勤（修正錯誤紀錄）</h2>
+<p class="hint">把錯誤的既有紀錄換成依實際出勤事實確認過的內容。訂正前的原始紀錄會完整保存在訂正紀錄中，不會消失；訂正後的新紀錄標記為補登並附訂正理由。請以員工本人簽章確認的出勤事實為依據訂正。</p>
+<form id="correct-form">
+<label for="correct-employee">員工</label>
+<select id="correct-employee"></select>
+<label for="correct-reason">訂正理由（必填，會保存在訂正紀錄中）</label>
+<input id="correct-reason" maxlength="200" required placeholder="例：訂正：代登時間錯誤，依本人簽章確認之實際出勤">
+<label for="correct-json">訂正內容（JSON 陣列：date、in、out，休息可加 breakStart／breakEnd）</label>
+<textarea id="correct-json" rows="8" style="width:100%;box-sizing:border-box;font:inherit;padding:10px;border:1px solid #cdbfba;border-radius:6px" placeholder='[{"date":"2026-09-02","in":"12:00","out":"17:00"}]'></textarea>
+<div><button type="submit">執行訂正</button></div>
+<p id="correct-status" role="status"></p>
+</form>
+<h3>訂正紀錄</h3>
+<button id="load-corrections" class="secondary" type="button">查看本月訂正紀錄</button>
+<ul class="plain" id="corrections"></ul>
+</section>
+
 <script>
 const $ = id => document.getElementById(id);
 const labels = { in: '出勤', out: '退勤', break_start: '休息開始', break_end: '休息結束' };
@@ -138,12 +156,15 @@ function needLogin(error) {
 async function loadEmployees() {
   const data = await api('/api/attendance/admin/employees');
   const manualSelect = $('manual-employee');
+  const correctSelect = $('correct-employee');
   manualSelect.textContent = '';
+  correctSelect.textContent = '';
   for (const employee of data.employees) {
     const option = document.createElement('option');
     option.value = employee.id;
     option.textContent = employee.name;
     manualSelect.append(option);
+    correctSelect.append(option.cloneNode(true));
   }
   const list = $('employees');
   list.textContent = '';
@@ -166,7 +187,19 @@ async function loadEmployees() {
         loadEmployees();
       } catch (error) { $('add-status').textContent = error.message; }
     });
-    li.append(span, btn);
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = 'secondary';
+    pinBtn.textContent = '重設 PIN';
+    pinBtn.addEventListener('click', async () => {
+      const pin = window.prompt(`為 ${employee.name} 設定新的 PIN（4〜8 位數字）。舊 PIN 無法查回，只能重設；設定後請私下告訴員工本人。`);
+      if (pin === null) return;
+      try {
+        await api(`/api/attendance/employees/${employee.id}/pin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: pin.trim() }) });
+        $('add-status').textContent = `已重設 ${employee.name} 的 PIN，請私下告訴員工本人。`;
+      } catch (error) { $('add-status').textContent = error.message; }
+    });
+    li.append(span, btn, pinBtn);
     list.append(li);
   }
 }
@@ -285,6 +318,47 @@ $('add-form').addEventListener('submit', async event => {
     $('add-status').textContent = error.message;
   }
 });
+
+$('correct-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  let days;
+  try {
+    days = JSON.parse($('correct-json').value);
+  } catch {
+    $('correct-status').textContent = '訂正內容不是正確的 JSON，請檢查格式。';
+    return;
+  }
+  const body = { employeeId: $('correct-employee').value, reason: $('correct-reason').value.trim(), days };
+  try {
+    const data = await api('/api/attendance/correct-days', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    $('correct-status').textContent = `已訂正 ${data.correctedDays} 天，原始紀錄已保存在訂正紀錄中。`;
+    loadRecords().catch(() => {});
+    loadCorrections().catch(() => {});
+  } catch (error) {
+    $('correct-status').textContent = error.message;
+  }
+});
+
+async function loadCorrections() {
+  const month = $('month').value || currentMonth();
+  const data = await api(`/api/attendance/corrections?month=${month}`);
+  const list = $('corrections');
+  list.textContent = '';
+  if (data.corrections.length === 0) {
+    const li = document.createElement('li');
+    li.textContent = `${month} 沒有訂正紀錄。`;
+    list.append(li);
+    return;
+  }
+  for (const c of data.corrections) {
+    const li = document.createElement('li');
+    const beforeText = c.before.length ? c.before.map(b => `${b.time} ${labels[b.type] || b.type}`).join('、') : '（無紀錄）';
+    const afterText = c.after ? `${c.after.in}–${c.after.out}${c.after.breakStart ? `（休息 ${c.after.breakStart}–${c.after.breakEnd}）` : ''}` : '（刪除）';
+    li.textContent = `${c.date} ${c.employeeName}：${beforeText} → ${afterText}｜${c.reason}｜訂正於 ${c.correctedAt}`;
+    list.append(li);
+  }
+}
+$('load-corrections').addEventListener('click', () => loadCorrections().catch(e => { $('correct-status').textContent = e.message; }));
 
 Promise.all([loadEmployees(), loadRecords()]).then(() => { statusEl.textContent = '已連線。打卡時間以日本時間（JST）記錄。'; }).catch(needLogin);
 </script>

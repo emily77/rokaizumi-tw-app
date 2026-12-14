@@ -189,6 +189,54 @@ describe("attendance manual backfill (admin only, flagged as manual)", () => {
     expect(summary?.breakMinutes).toBe(45);
   });
 
+  it("corrects a wrong day, keeps the original in the correction log, and rejects non-admin", async () => {
+    const noAdmin = await postJson("/api/attendance/correct-days", { employeeId, reason: "訂正測試", days: [{ date: "2026-10-12", in: "09:00", out: "17:00" }] });
+    expect(noAdmin.status).toBe(401);
+
+    const noReason = await postJson("/api/attendance/correct-days", { employeeId, days: [{ date: "2026-10-12", in: "09:00", out: "17:00" }] }, adminHeaders);
+    expect(noReason.status).toBe(400);
+
+    const corrected = await postJson(
+      "/api/attendance/correct-days",
+      { employeeId, reason: "訂正：代登時間錯誤，依本人簽章確認之實際出勤", days: [{ date: "2026-10-12", in: "09:00", out: "17:00", breakStart: "12:00", breakEnd: "13:00" }] },
+      adminHeaders
+    );
+    expect(corrected.status).toBe(200);
+    expect(corrected.data.correctedDays).toBe(1);
+    expect(corrected.data.results[0].before).toHaveLength(4);
+    expect(corrected.data.results[0].before[0]).toMatchObject({ type: "in", time: "10:00" });
+    expect(corrected.data.results[0].after).toMatchObject({ in: "09:00", out: "17:00" });
+
+    const response = await fetch(`${base}/api/attendance/records?month=2026-10`, { headers: adminHeaders });
+    const data = (await response.json()) as { summary: { date: string; employeeName: string; firstIn: string | null; lastOut: string | null; workMinutes: number | null; breakMinutes: number }[] };
+    const day = data.summary.find(s => s.date === "2026-10-12" && s.employeeName === "佐藤一郎");
+    expect(day?.firstIn).toBe("09:00");
+    expect(day?.lastOut).toBe("17:00");
+    expect(day?.breakMinutes).toBe(60);
+    expect(day?.workMinutes).toBe(420);
+
+    const logResponse = await fetch(`${base}/api/attendance/corrections?month=2026-10`, { headers: adminHeaders });
+    const logData = (await logResponse.json()) as { corrections: { date: string; reason: string; before: unknown[] }[] };
+    expect(logData.corrections).toHaveLength(1);
+    expect(logData.corrections[0].date).toBe("2026-10-12");
+    expect(logData.corrections[0].before).toHaveLength(4);
+    expect(logData.corrections[0].reason).toContain("訂正");
+  });
+
+  it("resets an employee PIN so only the new PIN works", async () => {
+    const noAdmin = await postJson(`/api/attendance/employees/${employeeId}/pin`, { pin: "4321" });
+    expect(noAdmin.status).toBe(401);
+
+    const reset = await postJson(`/api/attendance/employees/${employeeId}/pin`, { pin: "4321" }, adminHeaders);
+    expect(reset.status).toBe(200);
+
+    const oldPin = await postJson("/api/attendance/status", { employeeId, pin: "5678" });
+    expect(oldPin.status).toBe(401);
+
+    const newPin = await postJson("/api/attendance/status", { employeeId, pin: "4321" });
+    expect(newPin.status).toBe(200);
+  });
+
   it("batch backfills weekdays only and skips days that already have records", async () => {
     const body = { employeeId, fromDate: "2026-10-05", toDate: "2026-10-11", weekdays: [1, 2, 3, 4, 5], in: "10:00", out: "14:00" };
     const first = await postJson("/api/attendance/manual-batch", body, adminHeaders);
