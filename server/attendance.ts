@@ -26,6 +26,10 @@ export type AttendanceRecord = {
   /** true = 管理員事後補登（非即時打卡）。補登必須以實際出勤事實為依據。 */
   manual?: boolean;
   note?: string;
+  /** true = 管理員作廢（測試打卡、誤打等）。作廢不刪原始紀錄，只排除計算並保留理由。 */
+  voided?: boolean;
+  voidReason?: string;
+  voidedAtMs?: number;
 };
 
 type Employee = {
@@ -116,6 +120,8 @@ export type DaySummary = {
   breakMinutes: number;
   workMinutes: number | null; // 尚未退勤時為 null
   complete: boolean;
+  /** 當天被作廢的紀錄筆數（不計入工時，僅供管理員辨識）。 */
+  voidedCount: number;
 };
 
 export function summarize(records: AttendanceRecord[]): DaySummary[] {
@@ -130,6 +136,10 @@ export function summarize(records: AttendanceRecord[]): DaySummary[] {
   groups.forEach((list, key) => {
     const [employeeId, date] = key.split("|");
     const sorted = [...list].sort((a, b) => a.atMs - b.atMs);
+    // 作廢紀錄不計入彙總與工時；當天只有作廢紀錄時不產生彙總列。
+    const active = sorted.filter(r => !r.voided);
+    const voidedCount = sorted.length - active.length;
+    if (active.length === 0) return;
     let workMs = 0;
     let breakMs = 0;
     let segmentStart: number | null = null;
@@ -137,7 +147,7 @@ export function summarize(records: AttendanceRecord[]): DaySummary[] {
     let firstIn: number | null = null;
     let lastOut: number | null = null;
     let openSegment = false;
-    for (const r of sorted) {
+    for (const r of active) {
       if (r.type === "in") {
         segmentStart = r.atMs;
         openSegment = true;
@@ -163,12 +173,13 @@ export function summarize(records: AttendanceRecord[]): DaySummary[] {
     summaries.push({
       date,
       employeeId,
-      employeeName: sorted[0].employeeName,
+      employeeName: active[0].employeeName,
       firstIn: firstIn !== null ? jstTimeString(firstIn) : null,
       lastOut: lastOut !== null ? jstTimeString(lastOut) : null,
       breakMinutes: Math.round(breakMs / 60000),
       workMinutes: lastOut !== null || !openSegment ? Math.max(0, Math.round(netWorkMs / 60000)) : null,
       complete: !openSegment && lastOut !== null,
+      voidedCount,
     });
   });
   return summaries.sort((a, b) => (a.date === b.date ? a.employeeName.localeCompare(b.employeeName) : a.date < b.date ? 1 : -1));
@@ -189,10 +200,14 @@ function database(): mysql.Pool | null {
 
 async function ensureTables(db: mysql.Pool) {
   await db.query("CREATE TABLE IF NOT EXISTS attendance_employees (id VARCHAR(36) PRIMARY KEY, name VARCHAR(100) NOT NULL, pin_hash VARCHAR(200) NOT NULL, active TINYINT(1) NOT NULL DEFAULT 1, created_at_ms BIGINT NOT NULL)");
-  await db.query("CREATE TABLE IF NOT EXISTS attendance_records (id VARCHAR(36) PRIMARY KEY, employee_id VARCHAR(36) NOT NULL, type VARCHAR(20) NOT NULL, at_ms BIGINT NOT NULL, manual TINYINT(1) NOT NULL DEFAULT 0, note VARCHAR(255) NULL, INDEX idx_attendance_employee (employee_id), INDEX idx_attendance_at (at_ms))");
+  await db.query("CREATE TABLE IF NOT EXISTS attendance_records (id VARCHAR(36) PRIMARY KEY, employee_id VARCHAR(36) NOT NULL, type VARCHAR(20) NOT NULL, at_ms BIGINT NOT NULL, manual TINYINT(1) NOT NULL DEFAULT 0, note VARCHAR(255) NULL, voided TINYINT(1) NOT NULL DEFAULT 0, void_reason VARCHAR(255) NULL, voided_at_ms BIGINT NULL, INDEX idx_attendance_employee (employee_id), INDEX idx_attendance_at (at_ms))");
   // 既有資料表（補登功能上線前建立的）補上 manual / note 欄位；重複欄位錯誤忽略。
   try { await db.query("ALTER TABLE attendance_records ADD COLUMN manual TINYINT(1) NOT NULL DEFAULT 0"); } catch { /* 已存在 */ }
   try { await db.query("ALTER TABLE attendance_records ADD COLUMN note VARCHAR(255) NULL"); } catch { /* 已存在 */ }
+  // 作廢功能欄位（作廢不刪原始紀錄，只標記並保留理由與時間）。
+  try { await db.query("ALTER TABLE attendance_records ADD COLUMN voided TINYINT(1) NOT NULL DEFAULT 0"); } catch { /* 已存在 */ }
+  try { await db.query("ALTER TABLE attendance_records ADD COLUMN void_reason VARCHAR(255) NULL"); } catch { /* 已存在 */ }
+  try { await db.query("ALTER TABLE attendance_records ADD COLUMN voided_at_ms BIGINT NULL"); } catch { /* 已存在 */ }
   // 訂正紀錄表：保存每次訂正前的原始紀錄，訂正不抹除歷史。
   await db.query("CREATE TABLE IF NOT EXISTS attendance_corrections (id VARCHAR(36) PRIMARY KEY, employee_id VARCHAR(36) NOT NULL, date VARCHAR(10) NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, reason VARCHAR(255) NOT NULL, created_at_ms BIGINT NOT NULL, INDEX idx_attendance_corrections_employee (employee_id), INDEX idx_attendance_corrections_at (created_at_ms))");
 }
@@ -202,10 +217,12 @@ export type CorrectionLog = {
   employeeId: string;
   employeeName: string;
   date: string;
-  before: { type: AttendanceType; time: string; manual: boolean; note?: string }[];
+  before: { id?: string; type: AttendanceType; time: string; manual: boolean; note?: string }[];
   after: { in: string; out: string; breakStart?: string; breakEnd?: string } | null;
   reason: string;
   createdAtMs: number;
+  /** "void" = 作廢單筆紀錄（after 為 null）；"correct" = 整日訂正。 */
+  kind?: "correct" | "void";
 };
 
 // 本地測試用 JSON 檔後備（正式環境有 DATABASE_URL，不會使用）
@@ -291,16 +308,17 @@ async function setEmployeePin(id: string, pinHash: string): Promise<boolean> {
 async function deleteDayRecords(employeeId: string, date: string): Promise<AttendanceRecord[]> {
   const startMs = jstWallToMs(date, "00:00");
   const endMs = startMs + 24 * 60 * 60 * 1000;
-  const existing = (await listRecords({ startMs, endMs })).filter(r => r.employeeId === employeeId);
+  // 已作廢的紀錄不參與訂正：保留原樣（作廢標記與理由不被訂正抹除）。
+  const existing = (await listRecords({ startMs, endMs })).filter(r => r.employeeId === employeeId && !r.voided);
   if (existing.length === 0) return [];
   const db = database();
   if (db) {
     await ensureTables(db);
-    await db.execute("DELETE FROM attendance_records WHERE employee_id = ? AND at_ms >= ? AND at_ms < ?", [employeeId, startMs, endMs]);
+    await db.execute("DELETE FROM attendance_records WHERE employee_id = ? AND at_ms >= ? AND at_ms < ? AND voided = 0", [employeeId, startMs, endMs]);
     return existing;
   }
   const data = readFileData();
-  data.records = data.records.filter(r => !(r.employeeId === employeeId && r.atMs >= startMs && r.atMs < endMs));
+  data.records = data.records.filter(r => !(r.employeeId === employeeId && r.atMs >= startMs && r.atMs < endMs && !r.voided));
   writeFileData(data);
   return existing;
 }
@@ -329,20 +347,24 @@ async function listCorrectionLogs(month?: string): Promise<CorrectionLog[]> {
     const [rows] = month
       ? await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, date, before_json, after_json, reason, created_at_ms FROM attendance_corrections WHERE date LIKE ? ORDER BY created_at_ms DESC LIMIT 500", [`${month}%`])
       : await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, date, before_json, after_json, reason, created_at_ms FROM attendance_corrections ORDER BY created_at_ms DESC LIMIT 500");
-    return rows.map(r => ({
-      id: String(r.id),
-      employeeId: String(r.employee_id),
-      employeeName: names.get(String(r.employee_id)) ?? "",
-      date: String(r.date),
-      before: JSON.parse(String(r.before_json)) as CorrectionLog["before"],
-      after: JSON.parse(String(r.after_json)) as CorrectionLog["after"],
-      reason: String(r.reason),
-      createdAtMs: Number(r.created_at_ms),
-    }));
+    return rows.map(r => {
+      const after = JSON.parse(String(r.after_json)) as CorrectionLog["after"];
+      return {
+        id: String(r.id),
+        employeeId: String(r.employee_id),
+        employeeName: names.get(String(r.employee_id)) ?? "",
+        date: String(r.date),
+        before: JSON.parse(String(r.before_json)) as CorrectionLog["before"],
+        after,
+        reason: String(r.reason),
+        createdAtMs: Number(r.created_at_ms),
+        kind: after === null ? ("void" as const) : ("correct" as const),
+      };
+    });
   }
   return (readFileData().corrections ?? [])
     .filter(c => !month || c.date.startsWith(month))
-    .map(c => ({ ...c, employeeName: names.get(c.employeeId) ?? c.employeeName }))
+    .map(c => ({ ...c, employeeName: names.get(c.employeeId) ?? c.employeeName, kind: c.kind ?? (c.after === null ? ("void" as const) : ("correct" as const)) }))
     .sort((a, b) => b.createdAtMs - a.createdAtMs)
     .slice(0, 500);
 }
@@ -369,9 +391,9 @@ async function listRecords(range?: { startMs: number; endMs: number }): Promise<
   if (db) {
     await ensureTables(db);
     const [rows] = range
-      ? await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, type, at_ms, manual, note FROM attendance_records WHERE at_ms >= ? AND at_ms < ? ORDER BY at_ms DESC LIMIT 5000", [range.startMs, range.endMs])
-      : await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, type, at_ms, manual, note FROM attendance_records ORDER BY at_ms DESC LIMIT 5000");
-    return rows.map(r => ({ id: String(r.id), employeeId: String(r.employee_id), employeeName: names.get(String(r.employee_id)) ?? "", type: r.type as AttendanceType, atMs: Number(r.at_ms), manual: Boolean(r.manual), note: r.note ? String(r.note) : undefined }));
+      ? await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, type, at_ms, manual, note, voided, void_reason, voided_at_ms FROM attendance_records WHERE at_ms >= ? AND at_ms < ? ORDER BY at_ms DESC LIMIT 5000", [range.startMs, range.endMs])
+      : await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, type, at_ms, manual, note, voided, void_reason, voided_at_ms FROM attendance_records ORDER BY at_ms DESC LIMIT 5000");
+    return rows.map(r => ({ id: String(r.id), employeeId: String(r.employee_id), employeeName: names.get(String(r.employee_id)) ?? "", type: r.type as AttendanceType, atMs: Number(r.at_ms), manual: Boolean(r.manual), note: r.note ? String(r.note) : undefined, voided: Boolean(r.voided), voidReason: r.void_reason ? String(r.void_reason) : undefined, voidedAtMs: r.voided_at_ms ? Number(r.voided_at_ms) : undefined }));
   }
   return readFileData()
     .records.filter(r => !range || (r.atMs >= range.startMs && r.atMs < range.endMs))
@@ -380,18 +402,52 @@ async function listRecords(range?: { startMs: number; endMs: number }): Promise<
     .slice(0, 5000);
 }
 
+async function findRecord(id: string): Promise<AttendanceRecord | null> {
+  const employees = await listEmployees(false);
+  const names = new Map(employees.map(e => [e.id, e.name]));
+  const db = database();
+  if (db) {
+    await ensureTables(db);
+    const [rows] = await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, type, at_ms, manual, note, voided, void_reason, voided_at_ms FROM attendance_records WHERE id = ? LIMIT 1", [id]);
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return { id: String(r.id), employeeId: String(r.employee_id), employeeName: names.get(String(r.employee_id)) ?? "", type: r.type as AttendanceType, atMs: Number(r.at_ms), manual: Boolean(r.manual), note: r.note ? String(r.note) : undefined, voided: Boolean(r.voided), voidReason: r.void_reason ? String(r.void_reason) : undefined, voidedAtMs: r.voided_at_ms ? Number(r.voided_at_ms) : undefined };
+  }
+  const record = readFileData().records.find(r => r.id === id);
+  return record ? { ...record, employeeName: names.get(record.employeeId) ?? record.employeeName } : null;
+}
+
+/** 作廢單筆紀錄：只標記，不刪除。回傳 false 表示紀錄不存在或已作廢。 */
+async function voidRecord(id: string, reason: string, voidedAtMs: number): Promise<boolean> {
+  const db = database();
+  if (db) {
+    await ensureTables(db);
+    const [result] = await db.execute<mysql.ResultSetHeader>("UPDATE attendance_records SET voided = 1, void_reason = ?, voided_at_ms = ? WHERE id = ? AND voided = 0", [reason, voidedAtMs, id]);
+    return result.affectedRows > 0;
+  }
+  const data = readFileData();
+  const record = data.records.find(r => r.id === id);
+  if (!record || record.voided) return false;
+  record.voided = true;
+  record.voidReason = reason;
+  record.voidedAtMs = voidedAtMs;
+  writeFileData(data);
+  return true;
+}
+
 async function lastRecord(employeeId: string): Promise<AttendanceRecord | null> {
   const db = database();
   const employees = await listEmployees(false);
   const name = employees.find(e => e.id === employeeId)?.name ?? "";
   if (db) {
     await ensureTables(db);
-    const [rows] = await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, type, at_ms, manual, note FROM attendance_records WHERE employee_id = ? ORDER BY at_ms DESC LIMIT 1", [employeeId]);
+    // 作廢紀錄不影響打卡狀態機（例如測試打卡作廢後，員工可正常打下一次出勤）。
+    const [rows] = await db.query<mysql.RowDataPacket[]>("SELECT id, employee_id, type, at_ms, manual, note, voided, void_reason, voided_at_ms FROM attendance_records WHERE employee_id = ? AND voided = 0 ORDER BY at_ms DESC LIMIT 1", [employeeId]);
     if (rows.length === 0) return null;
     const r = rows[0];
-    return { id: String(r.id), employeeId: String(r.employee_id), employeeName: name, type: r.type as AttendanceType, atMs: Number(r.at_ms), manual: Boolean(r.manual), note: r.note ? String(r.note) : undefined };
+    return { id: String(r.id), employeeId: String(r.employee_id), employeeName: name, type: r.type as AttendanceType, atMs: Number(r.at_ms), manual: Boolean(r.manual), note: r.note ? String(r.note) : undefined, voided: Boolean(r.voided), voidReason: r.void_reason ? String(r.void_reason) : undefined, voidedAtMs: r.voided_at_ms ? Number(r.voided_at_ms) : undefined };
   }
-  const mine = readFileData().records.filter(r => r.employeeId === employeeId).sort((a, b) => b.atMs - a.atMs);
+  const mine = readFileData().records.filter(r => r.employeeId === employeeId && !r.voided).sort((a, b) => b.atMs - a.atMs);
   return mine.length ? { ...mine[0], employeeName: name } : null;
 }
 
@@ -480,7 +536,7 @@ router.post("/status", async (req, res) => {
     const today = jstDateString(Date.now());
     const all = await listRecords();
     const todays = all
-      .filter(r => r.employeeId === employee.id && jstDateString(r.atMs) === today)
+      .filter(r => r.employeeId === employee.id && !r.voided && jstDateString(r.atMs) === today)
       .sort((a, b) => a.atMs - b.atMs)
       .map(r => ({ type: r.type, time: jstTimeString(r.atMs), manual: Boolean(r.manual) }));
     return res.json({ employee: { id: employee.id, name: employee.name }, lastType: last?.type ?? null, allowed: allowedNext(last?.type ?? null), today: todays });
@@ -598,7 +654,8 @@ function parseManualDay(body: Record<string, unknown>): { day: ManualDay } | { e
 async function dayHasRecords(employeeId: string, date: string): Promise<boolean> {
   const startMs = jstWallToMs(date, "00:00");
   const records = await listRecords({ startMs, endMs: startMs + 24 * 60 * 60 * 1000 });
-  return records.some(r => r.employeeId === employeeId);
+  // 已作廢的紀錄不算「已有紀錄」：例如測試打卡作廢後，當天仍可依實際出勤補登。
+  return records.some(r => r.employeeId === employeeId && !r.voided);
 }
 
 async function createManualDay(employeeId: string, day: ManualDay): Promise<number> {
@@ -730,6 +787,52 @@ router.post("/correct-days", async (req, res) => {
   }
 });
 
+// ---------- 管理員作廢（單筆紀錄作廢，原始紀錄保留） ----------
+// 作廢用於測試打卡、誤打等不應計入工時的單筆紀錄：紀錄本身不刪除，
+// 只標記作廢並附理由與作廢時間；彙總、工時與打卡狀態機都排除作廢紀錄，
+// 作廢動作同時寫入訂正紀錄表（after 為 null）供日後追溯。
+router.post("/records/:id/void", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!sameOrigin(req)) return res.status(403).json({ error: "Invalid request." });
+  if (!(await requireAdmin(req))) return res.status(401).json({ error: "Please sign in as an administrator." });
+  const reason = field(req.body?.reason, 200);
+  if (!reason) return res.status(400).json({ error: "請填寫作廢理由（會保存在紀錄中）。" });
+  try {
+    const record = await findRecord(req.params.id);
+    if (!record) return res.status(404).json({ error: "找不到這筆打卡紀錄。" });
+    if (record.voided) return res.status(409).json({ error: "這筆紀錄已經作廢了。" });
+    const now = Date.now();
+    const ok = await voidRecord(record.id, reason, now);
+    if (!ok) return res.status(409).json({ error: "這筆紀錄已經作廢了。" });
+    await addCorrectionLog({
+      id: randomUUID(),
+      employeeId: record.employeeId,
+      employeeName: record.employeeName,
+      date: jstDateString(record.atMs),
+      before: [{ id: record.id, type: record.type, time: jstTimeString(record.atMs), manual: Boolean(record.manual), note: record.note }],
+      after: null,
+      reason: `作廢：${reason}`,
+      createdAtMs: now,
+      kind: "void",
+    });
+    return res.json({
+      ok: true,
+      record: {
+        id: record.id,
+        employeeName: record.employeeName,
+        type: record.type,
+        date: jstDateString(record.atMs),
+        time: jstTimeString(record.atMs),
+        voidReason: reason,
+        voidedAt: `${jstDateString(now)} ${jstTimeString(now)}`,
+      },
+    });
+  } catch (error) {
+    console.error("Could not void attendance record", error);
+    return res.status(503).json({ error: "作廢失敗，請再試一次。" });
+  }
+});
+
 router.get("/corrections", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   if (!(await requireAdmin(req))) return res.status(401).json({ error: "Please sign in as an administrator." });
@@ -744,6 +847,7 @@ router.get("/corrections", async (req, res) => {
         before: c.before,
         after: c.after,
         reason: c.reason,
+        kind: c.kind ?? (c.after === null ? "void" : "correct"),
         correctedAt: `${jstDateString(c.createdAtMs)} ${jstTimeString(c.createdAtMs)}`,
       })),
     });
@@ -765,7 +869,7 @@ router.get("/records", async (req, res) => {
     const records = await listRecords(jstMonthRangeMs(month));
     return res.json({
       month,
-      records: records.map(r => ({ id: r.id, employeeName: r.employeeName, type: r.type, date: jstDateString(r.atMs), time: jstTimeString(r.atMs), manual: Boolean(r.manual), note: r.note ?? "" })),
+      records: records.map(r => ({ id: r.id, employeeName: r.employeeName, type: r.type, date: jstDateString(r.atMs), time: jstTimeString(r.atMs), manual: Boolean(r.manual), note: r.note ?? "", voided: Boolean(r.voided), voidReason: r.voidReason ?? "", voidedAt: r.voidedAtMs ? `${jstDateString(r.voidedAtMs)} ${jstTimeString(r.voidedAtMs)}` : "" })),
       summary: summarize(records),
     });
   } catch (error) {
@@ -793,9 +897,9 @@ router.get("/records.csv", async (req, res) => {
         lines.push([s.date, s.employeeName, s.firstIn ?? "", s.lastOut ?? "", s.breakMinutes, s.workMinutes ?? "", s.complete ? "yes" : "no"].map(csvCell).join(","));
       }
     } else {
-      lines = ["date,time_jst,employee,type,source,note"];
+      lines = ["date,time_jst,employee,type,source,note,voided,void_reason"];
       for (const r of [...records].sort((a, b) => a.atMs - b.atMs)) {
-        lines.push([jstDateString(r.atMs), jstTimeString(r.atMs), r.employeeName, r.type, r.manual ? "manual" : "punch", r.note ?? ""].map(csvCell).join(","));
+        lines.push([jstDateString(r.atMs), jstTimeString(r.atMs), r.employeeName, r.type, r.manual ? "manual" : "punch", r.note ?? "", r.voided ? "yes" : "no", r.voidReason ?? ""].map(csvCell).join(","));
       }
     }
     res.setHeader("Content-Type", "text/csv; charset=utf-8");

@@ -86,6 +86,22 @@ describe("attendance pure helpers", () => {
     expect(summary.workMinutes).toBe(195);
     expect(summary.complete).toBe(true);
   });
+
+  it("excludes voided records from the summary and drops days with only voided records", () => {
+    const at = (d: number, h: number, m: number) => Date.UTC(2026, 10, d, h - 9, m);
+    const records = [
+      { id: "v1", employeeId: "e1", employeeName: "測試員工", type: "in" as const, atMs: at(9, 9, 0), voided: true, voidReason: "測試打卡" },
+      { id: "a1", employeeId: "e1", employeeName: "測試員工", type: "in" as const, atMs: at(9, 12, 0) },
+      { id: "a2", employeeId: "e1", employeeName: "測試員工", type: "out" as const, atMs: at(9, 17, 0) },
+      { id: "v2", employeeId: "e1", employeeName: "測試員工", type: "in" as const, atMs: at(10, 12, 30), voided: true, voidReason: "測試打卡" },
+    ];
+    const summaries = attendance.summarize(records);
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].date).toBe("2026-11-09");
+    expect(summaries[0].firstIn).toBe("12:00");
+    expect(summaries[0].workMinutes).toBe(300);
+    expect(summaries[0].voidedCount).toBe(1);
+  });
 });
 
 describe("attendance API (file fallback storage)", () => {
@@ -248,5 +264,100 @@ describe("attendance manual backfill (admin only, flagged as manual)", () => {
     expect(second.status).toBe(200);
     expect(second.data.createdDays).toBe(0);
     expect(second.data.skippedDays).toHaveLength(5);
+  });
+});
+
+describe("attendance void (admin only, record kept with reason)", () => {
+  let employeeId = "";
+
+  async function novemberRecords() {
+    const response = await fetch(`${base}/api/attendance/records?month=2026-11`, { headers: adminHeaders });
+    expect(response.status).toBe(200);
+    return (await response.json()) as {
+      records: { id: string; employeeName: string; type: string; date: string; time: string; voided: boolean; voidReason: string }[];
+      summary: { date: string; employeeName: string; firstIn: string | null; lastOut: string | null; workMinutes: number | null; complete: boolean; voidedCount: number }[];
+    };
+  }
+
+  beforeAll(async () => {
+    const created = await postJson("/api/attendance/employees", { name: "高橋健", pin: "2468" }, adminHeaders);
+    employeeId = created.data.employee.id;
+    for (const date of ["2026-11-10", "2026-11-11"]) {
+      const day = await postJson("/api/attendance/manual", { employeeId, date, in: "12:00", out: "17:00" }, adminHeaders);
+      expect(day.status).toBe(200);
+    }
+  });
+
+  it("rejects voiding without admin, without a reason, or for a missing record", async () => {
+    const data = await novemberRecords();
+    const target = data.records.find(r => r.employeeName === "高橋健" && r.date === "2026-11-10" && r.type === "in");
+    expect(target).toBeTruthy();
+
+    const noAdmin = await postJson(`/api/attendance/records/${target!.id}/void`, { reason: "測試打卡" });
+    expect(noAdmin.status).toBe(401);
+
+    const noReason = await postJson(`/api/attendance/records/${target!.id}/void`, {}, adminHeaders);
+    expect(noReason.status).toBe(400);
+
+    const missing = await postJson(`/api/attendance/records/00000000-0000-0000-0000-000000000000/void`, { reason: "測試打卡" }, adminHeaders);
+    expect(missing.status).toBe(404);
+  });
+
+  it("voids records, excludes them from summaries, keeps them visible, and logs the audit trail", async () => {
+    const before = await novemberRecords();
+    const day10 = before.records.filter(r => r.employeeName === "高橋健" && r.date === "2026-11-10");
+    expect(day10).toHaveLength(2);
+    const inRecord = day10.find(r => r.type === "in")!;
+    const outRecord = day10.find(r => r.type === "out")!;
+
+    const voidIn = await postJson(`/api/attendance/records/${inRecord.id}/void`, { reason: "測試打卡，本日未出勤" }, adminHeaders);
+    expect(voidIn.status).toBe(200);
+    expect(voidIn.data.record).toMatchObject({ date: "2026-11-10", time: "12:00", type: "in", voidReason: "測試打卡，本日未出勤" });
+
+    const doubleVoid = await postJson(`/api/attendance/records/${inRecord.id}/void`, { reason: "重複作廢" }, adminHeaders);
+    expect(doubleVoid.status).toBe(409);
+
+    const mid = await novemberRecords();
+    const midDay10 = mid.summary.find(s => s.date === "2026-11-10" && s.employeeName === "高橋健");
+    expect(midDay10?.firstIn).toBeNull();
+    expect(midDay10?.workMinutes).toBe(0);
+    expect(midDay10?.voidedCount).toBe(1);
+    const midDay11 = mid.summary.find(s => s.date === "2026-11-11" && s.employeeName === "高橋健");
+    expect(midDay11?.workMinutes).toBe(300);
+    expect(midDay11?.complete).toBe(true);
+    expect(midDay11?.voidedCount).toBe(0);
+
+    const voidOut = await postJson(`/api/attendance/records/${outRecord.id}/void`, { reason: "測試打卡，本日未出勤" }, adminHeaders);
+    expect(voidOut.status).toBe(200);
+
+    const after = await novemberRecords();
+    expect(after.summary.find(s => s.date === "2026-11-10" && s.employeeName === "高橋健")).toBeUndefined();
+    const kept = after.records.filter(r => r.employeeName === "高橋健" && r.date === "2026-11-10");
+    expect(kept).toHaveLength(2);
+    expect(kept.every(r => r.voided && r.voidReason === "測試打卡，本日未出勤")).toBe(true);
+    const day11 = after.summary.find(s => s.date === "2026-11-11" && s.employeeName === "高橋健");
+    expect(day11?.workMinutes).toBe(300);
+
+    const logResponse = await fetch(`${base}/api/attendance/corrections?month=2026-11`, { headers: adminHeaders });
+    const logData = (await logResponse.json()) as { corrections: { date: string; kind: string; reason: string; before: { id?: string; type: string; time: string }[]; after: unknown }[] };
+    const voids = logData.corrections.filter(c => c.kind === "void" && c.date === "2026-11-10");
+    expect(voids).toHaveLength(2);
+    expect(voids.every(c => c.after === null && c.reason.includes("作廢：測試打卡"))).toBe(true);
+    expect(voids.map(c => c.before[0].id).sort()).toEqual([inRecord.id, outRecord.id].sort());
+  });
+
+  it("lets the employee clock in again and allows re-backfilling a fully voided day", async () => {
+    const status = await postJson("/api/attendance/status", { employeeId, pin: "2468" });
+    expect(status.status).toBe(200);
+    expect(status.data.allowed).toEqual(["in"]);
+
+    const rebackfill = await postJson("/api/attendance/manual", { employeeId, date: "2026-11-10", in: "12:00", out: "17:00" }, adminHeaders);
+    expect(rebackfill.status).toBe(200);
+
+    const after = await novemberRecords();
+    const day10 = after.summary.find(s => s.date === "2026-11-10" && s.employeeName === "高橋健");
+    expect(day10?.workMinutes).toBe(300);
+    expect(day10?.complete).toBe(true);
+    expect(day10?.voidedCount).toBe(2);
   });
 });
