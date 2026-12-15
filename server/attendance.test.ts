@@ -361,3 +361,40 @@ describe("attendance void (admin only, record kept with reason)", () => {
     expect(day10?.voidedCount).toBe(2);
   });
 });
+
+describe("attendance admin void dialog (in-page, no native prompt/confirm)", () => {
+  const adminHtml = fs.readFileSync(
+    path.join(process.cwd(), "client/public/attendance/admin/index.html"),
+    "utf8",
+  );
+
+  it("uses an in-page dialog with a reason input and confirm/cancel buttons", () => {
+    expect(adminHtml).toContain('id="void-dialog"');
+    expect(adminHtml).toContain('id="void-reason"');
+    expect(adminHtml).toContain('id="void-confirm"');
+    expect(adminHtml).toContain("確定作廢");
+    expect(adminHtml).toContain('id="void-cancel"');
+    expect(adminHtml).toContain("取消");
+  });
+
+  it("does not use window.prompt or window.confirm in the void flow", () => {
+    const voidHandler = adminHtml.slice(
+      adminHtml.indexOf("voidBtn.addEventListener"),
+      adminHtml.indexOf("actionTd.append(voidBtn)"),
+    );
+    expect(voidHandler).toContain("openVoidDialog(row)");
+    expect(voidHandler).not.toContain("window.prompt");
+    expect(voidHandler).not.toContain("window.confirm");
+    const dialogScript = adminHtml.slice(adminHtml.indexOf("function openVoidDialog"));
+    expect(dialogScript).not.toContain("window.prompt");
+    expect(dialogScript).not.toContain("window.confirm");
+  });
+
+  it("requires a non-empty reason and a second confirmation before calling the void API", () => {
+    expect(adminHtml).toContain("$('void-next').disabled = !$('void-reason').value.trim()");
+    expect(adminHtml).toContain("作廢理由不能空白。");
+    expect(adminHtml).toContain('id="void-step-confirm"');
+    expect(adminHtml).toContain("確定要作廢這筆紀錄嗎？");
+    expect(adminHtml).toContain("/api/attendance/records/${row.id}/void");
+  });
+});
