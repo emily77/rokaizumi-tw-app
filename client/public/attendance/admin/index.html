@@ -20,6 +20,13 @@ ul.plain li{padding:8px 0;border-bottom:1px solid #e8ddda;display:flex;justify-c
 tr.voided td{color:#9a8a90;text-decoration:line-through}
 tr.voided td .badge-void{text-decoration:none}
 button.void-btn{background:#fff;color:#b03a3a;border:1px solid #b03a3a;padding:4px 10px;margin:0}
+.void-dialog{position:fixed;inset:0;background:rgba(51,36,43,.45);display:flex;align-items:center;justify-content:center;padding:20px;z-index:50}
+.void-dialog[hidden]{display:none}
+.void-dialog-card{background:#fff;border-radius:8px;padding:20px;max-width:480px;width:100%}
+.void-dialog-card h3{margin-top:0}
+#void-reason{width:100%;box-sizing:border-box}
+#void-confirm-detail{white-space:pre-line}
+button#void-confirm{background:#b03a3a}
 .weekdays label{display:inline-block;font-weight:400;margin:4px 10px 4px 0}
 .hint{color:#6b5a61;font-size:.9rem}
 @media print{
@@ -59,6 +66,30 @@ button.void-btn{background:#fff;color:#b03a3a;border:1px solid #b03a3a;padding:4
 <div class="wrap"><table id="records-table" hidden><thead><tr><th>日期</th><th>時間</th><th>員工</th><th>種類</th><th>來源</th><th class="no-print">操作</th></tr></thead><tbody></tbody></table></div>
 <p class="hint no-print">單筆紀錄打錯或只是測試打卡時，可按「作廢」：作廢的紀錄不會計入彙總與工時，但會保留在明細中標記作廢並附理由，不會消失；作廢動作也會寫入下方訂正紀錄。</p>
 <p id="records-status" role="status"></p>
+<div id="void-dialog" class="void-dialog no-print" hidden role="dialog" aria-modal="true" aria-labelledby="void-dialog-title">
+<div class="void-dialog-card">
+<h3 id="void-dialog-title">作廢打卡紀錄</h3>
+<p id="void-dialog-record"></p>
+<div id="void-step-reason">
+<label for="void-reason">作廢理由（必填，會保存在紀錄中；紀錄不會消失，只是不計入工時）</label>
+<input id="void-reason" maxlength="200" placeholder="例：測試打卡，本日未出勤">
+<div>
+<button id="void-next" type="button" disabled>下一步：確認作廢</button>
+<button id="void-cancel" class="secondary" type="button">取消</button>
+</div>
+</div>
+<div id="void-step-confirm" hidden>
+<p>確定要作廢這筆紀錄嗎？</p>
+<p id="void-confirm-detail"></p>
+<div>
+<button id="void-confirm" type="button">確定作廢</button>
+<button id="void-back" class="secondary" type="button">返回修改</button>
+<button id="void-cancel-confirm" class="secondary" type="button">取消</button>
+</div>
+</div>
+<p id="void-error" class="err" role="alert"></p>
+</div>
+</div>
 </section>
 
 <section class="card no-print">
@@ -266,20 +297,7 @@ async function loadRecords() {
       voidBtn.type = 'button';
       voidBtn.className = 'void-btn';
       voidBtn.textContent = '作廢';
-      voidBtn.addEventListener('click', async () => {
-        const reason = window.prompt(`作廢這筆紀錄：${row.date} ${row.time} ${row.employeeName} ${labels[row.type] || row.type}\n\n請填寫作廢理由（必填，會保存在紀錄中；紀錄不會消失，只是不計入工時）：`);
-        if (reason === null) return;
-        if (!reason.trim()) { $('records-status').textContent = '作廢理由不能空白。'; return; }
-        if (!window.confirm(`確定要作廢這筆紀錄嗎？\n${row.date} ${row.time} ${row.employeeName} ${labels[row.type] || row.type}\n理由：${reason.trim()}`)) return;
-        try {
-          await api(`/api/attendance/records/${row.id}/void`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: reason.trim() }) });
-          $('records-status').textContent = `已作廢：${row.date} ${row.time} ${row.employeeName} ${labels[row.type] || row.type}（理由：${reason.trim()}）。`;
-          loadRecords().catch(() => {});
-          loadCorrections().catch(() => {});
-        } catch (error) {
-          $('records-status').textContent = error.message;
-        }
-      });
+      voidBtn.addEventListener('click', () => openVoidDialog(row));
       actionTd.append(voidBtn);
     }
     tr.append(actionTd);
@@ -287,6 +305,66 @@ async function loadRecords() {
   }
   $('records-table').hidden = data.records.length === 0;
 }
+
+let pendingVoidRow = null;
+function voidRecordLabel(row) { return `${row.date} ${row.time} ${row.employeeName} ${labels[row.type] || row.type}`; }
+function openVoidDialog(row) {
+  pendingVoidRow = row;
+  $('void-dialog-record').textContent = `作廢這筆紀錄：${voidRecordLabel(row)}`;
+  $('void-reason').value = '';
+  $('void-error').textContent = '';
+  $('void-next').disabled = true;
+  $('void-step-reason').hidden = false;
+  $('void-step-confirm').hidden = true;
+  $('void-dialog').hidden = false;
+  $('void-reason').focus();
+}
+function closeVoidDialog() {
+  pendingVoidRow = null;
+  $('void-dialog').hidden = true;
+}
+$('void-reason').addEventListener('input', () => {
+  $('void-next').disabled = !$('void-reason').value.trim();
+});
+$('void-reason').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !$('void-next').disabled) $('void-next').click();
+});
+$('void-next').addEventListener('click', () => {
+  if (!pendingVoidRow) return;
+  const reason = $('void-reason').value.trim();
+  if (!reason) { $('void-error').textContent = '作廢理由不能空白。'; return; }
+  $('void-error').textContent = '';
+  $('void-confirm-detail').textContent = `${voidRecordLabel(pendingVoidRow)}\n理由：${reason}`;
+  $('void-step-reason').hidden = true;
+  $('void-step-confirm').hidden = false;
+  $('void-confirm').focus();
+});
+$('void-back').addEventListener('click', () => {
+  $('void-step-confirm').hidden = true;
+  $('void-step-reason').hidden = false;
+  $('void-reason').focus();
+});
+$('void-cancel').addEventListener('click', closeVoidDialog);
+$('void-cancel-confirm').addEventListener('click', closeVoidDialog);
+$('void-dialog').addEventListener('click', event => { if (event.target === $('void-dialog')) closeVoidDialog(); });
+$('void-confirm').addEventListener('click', async () => {
+  if (!pendingVoidRow) return;
+  const row = pendingVoidRow;
+  const reason = $('void-reason').value.trim();
+  if (!reason) { $('void-error').textContent = '作廢理由不能空白。'; return; }
+  $('void-confirm').disabled = true;
+  try {
+    await api(`/api/attendance/records/${row.id}/void`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason }) });
+    closeVoidDialog();
+    $('records-status').textContent = `已作廢：${voidRecordLabel(row)}（理由：${reason}）。`;
+    loadRecords().catch(() => {});
+    loadCorrections().catch(() => {});
+  } catch (error) {
+    $('void-error').textContent = error.message;
+  } finally {
+    $('void-confirm').disabled = false;
+  }
+});
 
 $('month').value = currentMonth();
 $('print').addEventListener('click', () => window.print());
