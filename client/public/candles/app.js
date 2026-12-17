@@ -125,7 +125,7 @@ const staticImages = n => {
   // C025 成品照以 webp sidecar 進版控（.webp.b64，build 時解碼），檔名與其他款不同。
   const webp25 = n === 25;
   return {
-    lit: `images/lit-${num}${suffix}.jpeg`,
+    lit: webp25 ? 'images/lit-25.webp' : `images/lit-${num}${suffix}.jpeg`,
     studio: webp25 ? 'images/studio-25.webp' : `images/studio-${num}${suffix}.jpeg`,
     original: webp25 ? 'images/candle-25.webp' : `images/candle-${num}.jpeg`,
     scene: sceneIds.has(n) ? `images/scene-${num}.webp` : null,
