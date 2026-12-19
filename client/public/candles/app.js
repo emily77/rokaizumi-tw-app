@@ -122,12 +122,11 @@ const sceneIds = new Set([1, 2, 3, 5, 7, 8, 9, 10, 13, 14, 15, 16, 17, 20, 21, 2
 const staticImages = n => {
   const num = String(n).padStart(2, '0');
   const suffix = n === 29 ? '-v2' : '';
-  // C025 成品照以 webp sidecar 進版控（.webp.b64，build 時解碼），檔名與其他款不同。
-  const webp25 = n === 25;
+  // 2026-12-19 新照片包：全部以 webp sidecar 進版控（.webp.b64，build 時解碼）。
   return {
-    lit: webp25 ? 'images/lit-25.webp' : `images/lit-${num}${suffix}.jpeg`,
-    studio: webp25 ? 'images/studio-25.webp' : `images/studio-${num}${suffix}.jpeg`,
-    original: webp25 ? 'images/candle-25.webp' : `images/candle-${num}.jpeg`,
+    lit: `images/lit-${num}${suffix}.webp`,
+    studio: `images/studio-${num}${suffix}.webp`,
+    original: `images/candle-${num}.webp`,
     scene: sceneIds.has(n) ? `images/scene-${num}.webp` : null,
     box: n === 20 ? 'images/box-20.jpeg' : null,
   };
