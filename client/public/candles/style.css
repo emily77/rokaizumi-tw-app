@@ -168,3 +168,35 @@ body{background:#faf7f1}
 #address-confirm p{margin:0 0 10px;line-height:1.6;color:#2b2527}
 #address-confirm .primary{width:100%;margin-bottom:8px}
 #address-confirm .pick{background:#fff}
+
+/* JP single-item shop (2026-12-24) */
+.card-price{font-family:Georgia,serif;font-size:1.25rem;font-weight:700;color:#70463f;margin:2px 0 10px}
+.card-price small{font-size:.78rem;font-weight:400;color:#81746d}
+.scent-label{display:block;font-size:.85rem;font-weight:700;color:#554b4b;margin-bottom:10px}
+.scent-select{display:block;width:100%;padding:11px;margin-top:6px;font:1rem/1.4 system-ui,sans-serif;color:#302a29;background:#fff;border:1px solid #ad9995;border-radius:3px}
+.card-status{min-height:1.3em;margin:8px 0 0;font-size:.82rem;color:#61333b}
+.cart-line{display:flex;justify-content:space-between;gap:14px;align-items:center;padding:12px 0;border-bottom:1px solid #e7ddd2}
+.cart-line-main{display:flex;flex-direction:column;gap:2px;min-width:0}
+.cart-line-main span{font-size:.82rem;color:#786e70}
+.cart-line-controls{display:flex;align-items:center;gap:8px;flex:none}
+.cart-line-controls button{min-width:36px;min-height:36px;border:1px solid #ad9995;background:#fff;color:#70463f;border-radius:3px;font-weight:700}
+.cart-line-controls .qty{min-width:1.6em;text-align:center;font-weight:700}
+.cart-line-controls .line-total{min-width:4.6em;text-align:right;font-weight:700}
+.cart-line-controls .remove{font-size:.82rem;padding:0 10px}
+.cart-totals{margin:16px 0 4px}
+.cart-totals>div{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px dashed #e7ddd2}
+.cart-totals dt{color:#554b4b}.cart-totals dd{margin:0;font-weight:700}
+.cart-totals .grand{font-size:1.15rem;border-bottom:0}
+.free-ship-note{min-height:1.4em;color:#61333b;font-size:.9rem;margin:6px 0 12px}
+.legal-list{max-width:850px}
+.legal-list>div{display:grid;grid-template-columns:190px 1fr;gap:14px;padding:10px 0;border-bottom:1px solid #e7ddd2}
+.legal-list dt{font-weight:700;color:#554b4b}
+.legal-list dd{margin:0;line-height:1.7}
+.payment-options{border:1px solid #ded2d0;border-radius:3px;padding:14px;margin:0 0 16px}
+.payment-options label{display:block;font-weight:500;margin:8px 0}
+.payment-options input{width:auto;margin-right:8px;accent-color:#744347}
+@media(max-width:640px){
+ .cart-line{flex-direction:column;align-items:flex-start}
+ .cart-line-controls{width:100%;justify-content:flex-start}
+ .legal-list>div{grid-template-columns:1fr;gap:2px}
+}

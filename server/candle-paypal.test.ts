@@ -54,6 +54,16 @@ describe("PayPal Orders adapter (mocked network only)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("creates a JPY order with integer yen amount (no decimals)", async () => {
+    respond(token());
+    respond(approval());
+    const api = await import("./candle-paypal");
+    await api.createPayPalCheckout({ ...input, amount: 2849, currency: "JPY" });
+    const body = JSON.parse(fetchMock.mock.calls.at(-1)[1].body);
+    expect(body.purchase_units[0].amount).toEqual({ currency_code: "JPY", value: "2849" });
+    await expect(api.createPayPalCheckout({ ...input, amount: 2849.5, currency: "JPY" })).rejects.toThrow("Invalid PayPal amount");
+  });
+
   it("creates an AUD CAPTURE order without customer PII and reuses a memory-only token", async () => {
     respond(token());
     respond(approval());

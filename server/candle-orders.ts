@@ -10,6 +10,38 @@ import { DEFAULT_PRICES, activeCandleIds, candlePrices, listCandleProducts } fro
 const router = Router();
 // 資料庫讀不到商品時的後備名單，維持原本寫死的 20 款。
 const fallbackAllowed = new Set([1, 2, 3, 5, 7, 8, 9, 10, 13, 14, 15, 16, 17, 20, 21, 25, 27, 28, 29, 30]);
+
+// 日本向け販売（2026-12-24改版）：プラットフォームの31種単品のみ、各¥1,999税込、組合販売なし。
+export const JP_PRICE = 1999;
+export const JP_SHIPPING = 850;
+export const JP_FREE_SHIPPING_FROM = 5000;
+export const JP_SCENTS = ["スズラン", "レモン", "パフューム", "シトラス", "マグノリア"];
+export const JP_PRODUCTS: Record<number, string> = {
+  1: "親子ぞうのキャンドル", 2: "レトリバーのキャンドル", 3: "たまごの中の子犬のキャンドル",
+  4: "フルーツパンケーキのキャンドル", 5: "氷入りカフェラテのキャンドル", 6: "アイスコーヒーのキャンドル",
+  7: "いちごシェイクのキャンドル", 8: "チェリーシェイクのキャンドル", 9: "パイナップルドリンクのキャンドル",
+  10: "パッションフルーツのキャンドル", 11: "マンゴーパフェのキャンドル", 12: "ザクロドリンクのキャンドル",
+  13: "グリーンゼリーのキャンドル", 14: "ブルーゼリーのキャンドル", 15: "淡色フラワーのキャンドル",
+  16: "ピンクの花カップキャンドル", 17: "花びら重なるカップキャンドル", 18: "白い花のカップキャンドル",
+  21: "マカロンとスイーツのキャンドル", 25: "くまとチョコレートのキャンドル", 26: "雪だるまとツリーのキャンドル",
+  27: "フルーツと花のケーキキャンドル", 28: "いちごケーキのキャンドル", 29: "ニットミトンと毛糸玉のキャンドル",
+  30: "バラの花球キャンドル", 31: "２色アイスクリームのキャンドル", 32: "花のガーデン缶キャンドル",
+  33: "花びら重なる缶入りキャンドル", 34: "泡たっぷりビールのグラスキャンドル", 35: "３色スクープのキャンドル",
+  36: "小さなフルーツケーキのキャンドル",
+};
+export type JpCartLine = { id: number; qty: number; scent: string };
+export function jpTotals(lines: JpCartLine[]) {
+  const count = lines.reduce((sum, l) => sum + l.qty, 0);
+  const subtotal = count * JP_PRICE;
+  const shipping = count === 0 || subtotal >= JP_FREE_SHIPPING_FROM ? 0 : JP_SHIPPING;
+  return { count, subtotal, shipping, total: subtotal + shipping };
+}
+const jpSku = (id: number) => `RZ-C${String(id).padStart(3, "0")}`;
+const jpLineLabel = (l: JpCartLine) => `${jpSku(l.id)} · ${JP_PRODUCTS[l.id] ?? jpSku(l.id)}（香り：${l.scent}）× ${l.qty}`;
+const yenLabel = (n: number) => `¥${n.toLocaleString("ja-JP")}`;
+// JPYは小数単位なし：amount_minorには円そのものを保存する。
+const amountMajor = (payment: { amount_minor: number; currency: string }) =>
+  payment.currency === "JPY" ? Number(payment.amount_minor) : Number(payment.amount_minor) / 100;
 let prices = { ...DEFAULT_PRICES };
 const staticSku = (n: number) => `RZ-C${String(n === 20 ? 26 : n).padStart(3, "0")}`;
 let skuOverrides: Record<number, string> = {};
@@ -38,7 +70,8 @@ router.get("/", async (req, res) => {
     const db = database();
     if (!db) return res.status(503).json({ error: "Orders are temporarily unavailable." });
     await ensureNotificationTable(db);
-    const [rows] = await db.query("SELECT o.id, o.created_at, o.customer_name, o.customer_email, o.customer_phone, o.street_address, o.suburb, o.state, o.postcode, o.items, o.note, o.status, o.payment_method, n.sent_at AS notified_at FROM candle_orders o LEFT JOIN candle_order_notifications n ON n.order_id = o.id ORDER BY o.created_at DESC LIMIT 200");
+    await ensureCandleOrderMarketColumn(db);
+    const [rows] = await db.query("SELECT o.id, o.created_at, o.customer_name, o.customer_email, o.customer_phone, o.street_address, o.suburb, o.state, o.postcode, o.items, o.note, o.status, o.payment_method, o.market, n.sent_at AS notified_at FROM candle_orders o LEFT JOIN candle_order_notifications n ON n.order_id = o.id ORDER BY o.created_at DESC LIMIT 200");
     return res.json({ orders: rows });
   } catch {
     return res.status(401).json({ error: "Please sign in as an administrator." });
@@ -91,9 +124,14 @@ function database() {
   return pool;
 }
 
+async function ensureCandleOrderMarketColumn(db: mysql.Pool) {
+  try { await db.query("ALTER TABLE candle_orders ADD COLUMN market varchar(2) NOT NULL DEFAULT 'AU'"); } catch { /* existing column or table */ }
+}
+
 type CandleOrder = {
   id: string; name: string; email: string; phone: string; street: string;
-  suburb: string; state: string; postcode: string; items: number[]; note: string; market?: "AU" | "TW";
+  suburb: string; state: string; postcode: string; items: number[]; note: string; market?: "AU" | "TW" | "JP";
+  cartLines?: JpCartLine[]; subtotal?: number; shipping?: number;
   paymentMethod?: "bank_transfer" | "card" | "paypal";
   amount?: number; checkoutUrl?: string;
 };
@@ -112,9 +150,11 @@ const audPayment = {
   bank: { accountHolder: "ろかいずみ合同会社", bsb: "774-001", accountNumber: "250413129", bankName: "Wise Australia Pty Ltd" },
 };
 
-const candlePrice = (market: "AU" | "TW") => market === "TW"
+const candlePrice = (market: "AU" | "TW" | "JP") => market === "TW"
   ? { currency: "twd", amount: prices.twd, label: "ROKA IZUMI · 任選五款手作蠟燭" }
-  : { currency: "aud", amount: prices.aud, label: "ROKA IZUMI · Five handmade candles" };
+  : market === "JP"
+    ? { currency: "jpy", amount: JP_PRICE, label: "ROKA IZUMI · 手作りキャンドル" }
+    : { currency: "aud", amount: prices.aud, label: "ROKA IZUMI · Five handmade candles" };
 const audLabel = () => `A$${prices.aud}`;
 const twdLabel = () => `NT$${prices.twd.toLocaleString("en-US")}`;
 
@@ -124,7 +164,7 @@ const fragranceFromNote = (note: string): string | undefined => {
   return value || undefined;
 };
 
-async function createCandleCheckout(order: CandleOrder, market: "AU" | "TW", receiptToken?: string) {
+async function createCandleCheckout(order: CandleOrder, market: "AU" | "TW" | "JP", receiptToken?: string) {
   const key = process.env.STRIPE_SECRET_KEY || process.env.LINE_SHOP_STRIPE_SECRET_KEY;
   if (!key) throw new Error("Stripe payment is not configured");
   const stripe = new Stripe(key);
@@ -132,10 +172,17 @@ async function createCandleCheckout(order: CandleOrder, market: "AU" | "TW", rec
   const fragrance = fragranceFromNote(order.note);
   const origin = process.env.PUBLIC_BASE_URL || "https://rokaizumi-tw.jp";
   const path = market === "TW" ? "/candles-tw/" : "/candles/";
+  const lineItems = market === "JP" && order.cartLines?.length
+    ? [
+        ...order.cartLines.map(l => ({ price_data: { currency: "jpy", product_data: { name: `${JP_PRODUCTS[l.id] ?? jpSku(l.id)}（${jpSku(l.id)}・香り：${l.scent}）` }, unit_amount: JP_PRICE }, quantity: l.qty })),
+        ...(order.shipping ? [{ price_data: { currency: "jpy", product_data: { name: "送料" }, unit_amount: order.shipping }, quantity: 1 }] : []),
+      ]
+    : [{ price_data: { currency: price.currency, product_data: { name: price.label }, unit_amount: price.currency === "jpy" ? price.amount : price.amount * 100 }, quantity: 1 }];
   const session = await stripe.checkout.sessions.create({
     mode: "payment",
     payment_method_types: ["card"],
-    line_items: [{ price_data: { currency: price.currency, product_data: { name: price.label }, unit_amount: price.amount * 100 }, quantity: 1 }],
+    ...(market === "JP" ? { locale: "ja" as const } : {}),
+    line_items: lineItems,
     customer_email: order.email,
     billing_address_collection: "required",
     success_url: receiptToken ? `${origin}${path}?payment=success&order=${order.id}&receipt=${receiptToken}` : `${origin}${path}?payment=success&session_id={CHECKOUT_SESSION_ID}`,
@@ -147,7 +194,7 @@ async function createCandleCheckout(order: CandleOrder, market: "AU" | "TW", rec
 }
 
 type OnlinePayment = mysql.RowDataPacket & {
-  order_id: string; market: "AU" | "TW"; method: "card" | "paypal";
+  order_id: string; market: "AU" | "TW" | "JP"; method: "card" | "paypal";
   provider_id: string | null; amount_minor: number; currency: string;
   checkout_url: string | null; receipt_hash: string; capture_id: string | null;
 };
@@ -174,12 +221,12 @@ async function prepareOnlineCheckout(db: mysql.Pool, order: CandleOrder, receipt
   const origin = process.env.PUBLIC_BASE_URL || "https://rokaizumi-tw.jp";
   let id: string; let url: string;
   if (order.paymentMethod === "paypal") {
-    const result = await createPayPalCheckout({ orderId: order.id, amount: order.amount!, currency: "AUD",
+    const result = await createPayPalCheckout({ orderId: order.id, amount: order.amount!, currency: order.market === "JP" ? "JPY" : "AUD",
       returnUrl: `${origin}/candles/?payment=paypal&order=${order.id}&receipt=${receiptToken}`,
       cancelUrl: `${origin}/candles/?payment=cancelled&order=${order.id}&receipt=${receiptToken}` });
     id = result.id; url = result.url;
   } else {
-    const result = await createCandleCheckout(order, "AU", receiptToken);
+    const result = await createCandleCheckout(order, order.market ?? "AU", receiptToken);
     id = result.id; url = result.url!;
     await db.execute("UPDATE candle_orders SET stripe_session_id = ? WHERE id = ?", [id, order.id]);
   }
@@ -217,7 +264,7 @@ router.get("/payment-status", async (req, res) => {
         rows[0].status = "paid";
       }
     }
-    res.json({ orderNumber: payment.order_id, status: rows[0].status, method: payment.method, amount: payment.amount_minor / 100, currency: payment.currency, checkoutUrl: rows[0].status === "paid" ? undefined : payment.checkout_url });
+    res.json({ orderNumber: payment.order_id, status: rows[0].status, method: payment.method, amount: amountMajor(payment), currency: payment.currency, checkoutUrl: rows[0].status === "paid" ? undefined : payment.checkout_url });
   } catch { res.status(503).json({ error: "Payment verification is temporarily unavailable. Do not pay again; please check your email or contact us with your order number." }); }
 });
 
@@ -234,9 +281,13 @@ router.post("/checkout/resume", async (req, res) => {
     if (!row || row.status === "paid") return res.status(409).json({ error: "This order has already been paid or is unavailable. Do not pay again." });
     if (payment.checkout_url) return res.json({ checkoutUrl: payment.checkout_url });
     if (!onlinePaymentAvailable(payment.method)) return res.status(503).json({ error: "This payment method is temporarily unavailable. Please reply to your confirmation email." });
+    const rawItems = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+    const cartLines: JpCartLine[] | undefined = Array.isArray(rawItems) && rawItems.length && typeof rawItems[0] === "object" ? rawItems : undefined;
+    const jp = payment.market === "JP" && cartLines ? jpTotals(cartLines) : undefined;
     const checkoutUrl = await prepareOnlineCheckout(db, { id: row.id, name: row.customer_name, email: row.customer_email, phone: row.customer_phone,
       street: row.street_address, suburb: row.suburb, state: row.state, postcode: row.postcode, note: row.note,
-      items: typeof row.items === "string" ? JSON.parse(row.items) : row.items, market: "AU", paymentMethod: payment.method, amount: payment.amount_minor / 100 }, req.body.receipt);
+      items: cartLines ? cartLines.map(l => l.id) : rawItems, cartLines, subtotal: jp?.subtotal, shipping: jp?.shipping,
+      market: payment.market, paymentMethod: payment.method, amount: amountMajor(payment) }, req.body.receipt);
     return res.json({ checkoutUrl });
   } catch { return res.status(503).json({ error: "Your order is saved. Payment is temporarily unavailable; please reply to your confirmation email. Do not place another order." }); }
 });
@@ -246,7 +297,7 @@ export function verifiedPayPalCapture(result: Record<string, any>, payment: Pick
   const unit = result.purchase_units[0];
   if (unit.custom_id !== payment.order_id || unit.invoice_id !== payment.order_id || unit.reference_id !== payment.order_id) throw new Error("PayPal order binding mismatch");
   const captures = unit.payments?.captures;
-  const expected = (payment.amount_minor / 100).toFixed(2);
+  const expected = payment.currency === "JPY" ? String(Math.round(Number(payment.amount_minor))) : (payment.amount_minor / 100).toFixed(2);
   if (unit.amount?.currency_code !== payment.currency || unit.amount?.value !== expected || !Array.isArray(captures) || captures.length !== 1) throw new Error("PayPal payment amount mismatch");
   const capture = captures[0];
   if (capture.status !== "COMPLETED" || capture.final_capture !== true || typeof capture.id !== "string" || !capture.id || capture.amount?.currency_code !== payment.currency || capture.amount?.value !== expected) throw new Error("PayPal capture is not completed");
@@ -257,7 +308,7 @@ async function recordPayPalPaid(db: mysql.Pool, payment: OnlinePayment, result: 
   const captureId = verifiedPayPalCapture(result, payment);
   await db.execute("UPDATE candle_online_payments SET capture_id = ? WHERE order_id = ? AND provider_id = ?", [captureId, payment.order_id, payment.provider_id]);
   await ensurePaidEmailTable(db);
-  await db.execute("INSERT IGNORE INTO candle_paid_emails (order_id, market, kind, sent_at) VALUES (?, 'AU', 'customer', NULL), (?, 'AU', 'merchant', NULL)", [payment.order_id, payment.order_id]);
+  await db.execute("INSERT IGNORE INTO candle_paid_emails (order_id, market, kind, sent_at) VALUES (?, ?, 'customer', NULL), (?, ?, 'merchant', NULL)", [payment.order_id, payment.market, payment.order_id, payment.market]);
   await db.execute("UPDATE candle_orders SET status = 'paid' WHERE id = ? AND payment_method = 'paypal'", [payment.order_id]);
   void retryPaidCandleEmails();
 }
@@ -279,7 +330,7 @@ router.post("/paypal/capture", async (req, res) => {
     }
     if (result.status !== "COMPLETED") return res.status(202).json({ status: "awaiting_payment", orderNumber: payment.order_id, message: "Your payment is still being verified. Do not pay again; please check your email shortly." });
     await recordPayPalPaid(db, payment, result);
-    return res.json({ status: "paid", orderNumber: payment.order_id, amount: payment.amount_minor / 100, currency: payment.currency });
+    return res.json({ status: "paid", orderNumber: payment.order_id, amount: amountMajor(payment), currency: payment.currency });
   } catch { return res.status(503).json({ error: "We could not verify your PayPal payment yet. Do not pay again; please check your email or contact us with your order number." }); }
 });
 
@@ -327,6 +378,17 @@ function orderNotificationSubject(order: CandleOrder) {
 
 function orderNotificationText(order: CandleOrder) {
   const paymentStatus = order.paymentMethod === "card" ? "等待 Stripe 信用卡付款" : order.paymentMethod === "paypal" ? "等待 PayPal 付款" : "等待銀行轉帳";
+  if (order.market === "JP") return [
+    `新蠟燭訂單（日本官網）：${order.id}`,
+    `客人：${order.name}`,
+    `Email：${order.email}`,
+    `電話：${order.phone}`,
+    `地址：〒${order.postcode} ${order.state}${order.suburb}${order.street}`,
+    `商品：\n${(order.cartLines ?? []).map(jpLineLabel).join("\n")}`,
+    `金額：商品 ${yenLabel(order.subtotal ?? 0)}＋送料 ${yenLabel(order.shipping ?? 0)}＝合計 ${yenLabel(order.amount ?? 0)}（税込）。目前${paymentStatus}。`,
+    `備註：${order.note || "無"}`,
+    `訂單管理：https://rokaizumi-tw.jp/candles/orders/`,
+  ].join("\n");
   return [
     `新蠟燭訂單：${order.id}`,
     `客人：${order.name}`,
@@ -401,6 +463,24 @@ const candleNames: Record<number, string> = {
 
 export function customerConfirmationText(order: CandleOrder, paymentMethod: CandlePaymentMethod = "bank_transfer") {
   const amount = order.amount ?? (order.market === "TW" ? prices.twd : prices.aud);
+  if (order.market === "JP") return [
+    `${order.name} 様`, "", "ROKA IZUMIの手作りキャンドルをご注文いただき、ありがとうございます。",
+    `注文番号 ${order.id} を受け付けました。現在お支払い確認待ちです。本メールは領収書ではありません。`,
+    "", "ご注文内容", ...(order.cartLines ?? []).map(l => `${jpLineLabel(l)}　${yenLabel(l.qty * JP_PRICE)}`),
+    "", `商品合計：${yenLabel(order.subtotal ?? 0)}（税込）`,
+    `送料：${order.shipping ? yenLabel(order.shipping) : "無料"}`,
+    `合計：${yenLabel(amount)}（税込）`,
+    paymentMethod === "paypal"
+      ? "お支払いはPayPalの決済ページで完了してください。別途お振込みは不要です。"
+      : "お支払いはStripeの決済ページでクレジットカードにて完了してください。別途お振込みは不要です。",
+    ...(order.checkoutUrl ? [`決済ページ：${order.checkoutUrl}`] : []),
+    "", "お届け先", order.name, `〒${order.postcode} ${order.state}${order.suburb}${order.street}`, `電話：${order.phone}`,
+    ...(order.note ? [`備考：${order.note}`] : []),
+    "", "お支払い確認後、通常3営業日ほどで制作・発送し、追跡番号をメールでお知らせします（配送日数は別途）。",
+    "手作りのため、色合いや細部には個体差があります。色の指定はできません。",
+    "お届け先の修正は、本メールに注文番号を添えてご返信ください。再度ご注文いただく必要はありません。",
+    "", "ROKA IZUMI · 大阪で手作り", "https://rokaizumi-tw.jp/candles/",
+  ].join("\n");
   if (order.market === "TW") return [
     `${order.name} 您好：`, "", "謝謝您訂購 ROKA IZUMI 手作蠟燭！",
     `已收到訂單 ${order.id}。目前尚待付款，本信不是付款收據。`,
@@ -452,9 +532,9 @@ const escapeEmailHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ 
 
 async function notifyCustomer(order: CandleOrder, paymentMethod: CandlePaymentMethod = "bank_transfer") {
   const text = customerConfirmationText(order, paymentMethod);
-  const heading = order.market === "TW" ? "訂單確認 — 尚待付款" : "Order confirmation — awaiting payment";
+  const heading = order.market === "JP" ? "ご注文確認 — お支払い確認待ち" : order.market === "TW" ? "訂單確認 — 尚待付款" : "Order confirmation — awaiting payment";
   const html = `<div style="max-width:640px;margin:auto;padding:24px;font:16px/1.65 Arial,sans-serif;color:#302a29"><h1 style="font:28px Georgia,serif">ROKA IZUMI</h1><h2 style="font-size:20px">${heading}</h2><div style="white-space:pre-wrap">${escapeEmailHtml(text).replace(/\n/g, "<br>")}</div></div>`;
-  return sendOrderEmail(order.email, order.market === "TW" ? `ROKA IZUMI｜訂單 ${order.id} — 尚待付款` : `ROKA IZUMI | Order ${order.id} — awaiting payment`, text, `${order.id}-customer`, html);
+  return sendOrderEmail(order.email, order.market === "JP" ? `ROKA IZUMI｜ご注文 ${order.id} — お支払い確認待ち` : order.market === "TW" ? `ROKA IZUMI｜訂單 ${order.id} — 尚待付款` : `ROKA IZUMI | Order ${order.id} — awaiting payment`, text, `${order.id}-customer`, html);
 }
 
 // Only newly queued orders are enrolled; deployment never emails historical customers.
@@ -476,8 +556,9 @@ export async function retryPendingCustomerEmails() {
   try {
     await ensureCustomerEmailTable(db);
     await ensureTaiwanTable(db);
+    await ensureCandleOrderMarketColumn(db);
     const [rows] = await db.query<mysql.RowDataPacket[]>(`SELECT o.id, o.customer_name, o.customer_email, o.customer_phone,
-      o.street_address, o.suburb, o.state, o.postcode, o.items, o.note, o.payment_method, 'AU' AS market
+      o.street_address, o.suburb, o.state, o.postcode, o.items, o.note, o.payment_method, COALESCE(o.market,'AU') AS market
       FROM candle_orders o INNER JOIN candle_customer_emails c ON c.order_id = o.id
       WHERE c.sent_at IS NULL AND o.status = 'awaiting_payment' AND c.created_at < UTC_TIMESTAMP() - INTERVAL 2 MINUTE
       UNION ALL
@@ -487,11 +568,14 @@ export async function retryPendingCustomerEmails() {
       WHERE c.sent_at IS NULL AND o.status IN ('awaiting_payment', 'awaiting_reply') AND c.created_at < UTC_TIMESTAMP() - INTERVAL 2 MINUTE
       LIMIT 100`);
     for (const row of rows) {
-      const items = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+      const rawItems = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+      const cartLines: JpCartLine[] | undefined = Array.isArray(rawItems) && rawItems.length && typeof rawItems[0] === "object" ? rawItems : undefined;
+      const items = cartLines ? cartLines.map(l => l.id) : rawItems;
+      const jp = row.market === "JP" && cartLines ? jpTotals(cartLines) : undefined;
       const payment = await onlinePayment(db, row.id);
-      const sent = await notifyCustomer({ amount: payment ? payment.amount_minor / 100 : undefined, checkoutUrl: payment?.checkout_url ?? undefined, id: row.id, name: row.customer_name, email: row.customer_email,
+      const sent = await notifyCustomer({ amount: payment ? amountMajor(payment) : jp?.total, subtotal: jp?.subtotal, shipping: jp?.shipping, cartLines, checkoutUrl: payment?.checkout_url ?? undefined, id: row.id, name: row.customer_name, email: row.customer_email,
         phone: row.customer_phone, street: row.street_address, suburb: row.suburb, state: row.state,
-        postcode: row.postcode, items, note: row.note, market: row.market === "TW" ? "TW" : "AU", paymentMethod: parsePaymentMethod(row.payment_method) }, parsePaymentMethod(row.payment_method));
+        postcode: row.postcode, items, note: row.note, market: row.market === "TW" ? "TW" : row.market === "JP" ? "JP" : "AU", paymentMethod: parsePaymentMethod(row.payment_method) }, parsePaymentMethod(row.payment_method));
       if (sent) await recordCustomerEmail(db, row.id);
     }
   } catch (error) {
@@ -520,16 +604,19 @@ async function retryPendingNotifications() {
   if (!db) return;
   try {
     await ensureNotificationTable(db);
+    await ensureCandleOrderMarketColumn(db);
     const [rows] = await db.query<mysql.RowDataPacket[]>(`SELECT o.id, o.customer_name, o.customer_email, o.customer_phone,
-      o.street_address, o.suburb, o.state, o.postcode, o.items, o.note, o.payment_method
+      o.street_address, o.suburb, o.state, o.postcode, o.items, o.note, o.payment_method, COALESCE(o.market,'AU') AS market
       FROM candle_orders o LEFT JOIN candle_order_notifications n ON n.order_id = o.id
       WHERE n.order_id IS NULL ORDER BY o.created_at ASC LIMIT 100`);
     for (const row of rows) {
-      const items = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+      const rawItems = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+      const cartLines: JpCartLine[] | undefined = Array.isArray(rawItems) && rawItems.length && typeof rawItems[0] === "object" ? rawItems : undefined;
+      const jp = row.market === "JP" && cartLines ? jpTotals(cartLines) : undefined;
       const payment = await onlinePayment(db, row.id);
-      const sent = await notifyNewOrder({ amount: payment ? payment.amount_minor / 100 : undefined, id: row.id, name: row.customer_name, email: row.customer_email,
+      const sent = await notifyNewOrder({ amount: payment ? amountMajor(payment) : jp?.total, subtotal: jp?.subtotal, shipping: jp?.shipping, cartLines, id: row.id, name: row.customer_name, email: row.customer_email,
         phone: row.customer_phone, street: row.street_address, suburb: row.suburb, state: row.state,
-        postcode: row.postcode, items, note: row.note, paymentMethod: parsePaymentMethod(row.payment_method) });
+        postcode: row.postcode, items: cartLines ? cartLines.map(l => l.id) : rawItems, note: row.note, market: row.market === "JP" ? "JP" : "AU", paymentMethod: parsePaymentMethod(row.payment_method) });
       if (!sent) break;
       await recordNotification(row.id);
     }
@@ -541,7 +628,7 @@ async function retryPendingNotifications() {
     for (const row of twRows) {
       const items = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
       const payment = await onlinePayment(db, row.id);
-      const sent = await notifyNewOrder({ amount: payment ? payment.amount_minor / 100 : undefined, id: row.id, name: row.customer_name, email: row.customer_email,
+      const sent = await notifyNewOrder({ amount: payment ? amountMajor(payment) : undefined, id: row.id, name: row.customer_name, email: row.customer_email,
         phone: row.customer_phone, street: row.street_address, suburb: row.suburb, state: row.state,
         postcode: row.postcode, items, note: row.note, market: "TW", paymentMethod: parsePaymentMethod(row.payment_method) });
       if (!sent) break;
@@ -564,7 +651,7 @@ export async function retryPaidCandleEmails() {
   paidRetryRunning = true;
   try {
     await ensurePaidEmailTable(db);
-    for (const market of ["AU", "TW"] as const) {
+    for (const market of ["JP", "AU", "TW"] as const) {
       const table = market === "TW" ? "candle_orders_tw" : "candle_orders";
       // Only rows enrolled by a verified payment are considered, never historical orders.
       const [queued] = await db.query<mysql.RowDataPacket[]>("SELECT order_id, kind FROM candle_paid_emails WHERE market = ? AND sent_at IS NULL LIMIT 100", [market]);
@@ -572,13 +659,19 @@ export async function retryPaidCandleEmails() {
         const [rows] = await db.execute<mysql.RowDataPacket[]>(`SELECT * FROM ${table} WHERE id = ? AND status = 'paid'`, [mail.order_id]);
         if (rows.length !== 1) continue;
         const row = rows[0];
-        const items: number[] = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
-        const designs = items.map(n => `${skuOverrides[n] || staticSku(n)} · ${candleNames[n] ?? staticSku(n)}`).join("\n");
+        const rawItems = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+        const cartLines: JpCartLine[] | undefined = Array.isArray(rawItems) && rawItems.length && typeof rawItems[0] === "object" ? rawItems : undefined;
+        const items: number[] = cartLines ? cartLines.map(l => l.id) : rawItems;
+        const designs = cartLines ? cartLines.map(jpLineLabel).join("\n") : items.map(n => `${skuOverrides[n] || staticSku(n)} · ${candleNames[n] ?? staticSku(n)}`).join("\n");
         const merchant = mail.kind === "merchant";
         const payment = await onlinePayment(db, row.id);
-        const paidAmount = payment ? payment.amount_minor / 100 : (market === "TW" ? prices.twd : prices.aud);
+        const paidAmount = payment ? amountMajor(payment) : (market === "TW" ? prices.twd : market === "JP" && cartLines ? jpTotals(cartLines).total : prices.aud);
         const paidProvider = row.payment_method === "paypal" ? "PayPal" : row.payment_method === "bank_transfer" ? "Bank transfer" : "Stripe";
-        const text = market === "TW" ? [
+        const text = market === "JP" ? [
+          `注文番号 ${row.id}：お支払い完了`, `${paidProvider}にて ${yenLabel(paidAmount)}（税込・送料込み）のお支払いを確認しました。`, designs,
+          "通常3営業日ほどで制作・発送し、追跡番号をメールでお知らせします（配送日数は別途）。",
+          ...(merchant ? [`お客様：${row.customer_name}`, `Email：${row.customer_email}`, `電話：${row.customer_phone}`, `住所：〒${row.postcode} ${row.state}${row.suburb}${row.street_address}`, `備考：${row.note || "なし"}`] : ["お届け先の修正は、注文番号を添えて本メールにご返信ください。"]),
+        ].join("\n") : market === "TW" ? [
           `訂單 ${row.id}：付款成功`, `已確認 ${paidProvider} 付款 NT$${paidAmount.toLocaleString("en-US")}，含寄送台灣運費。`, designs,
           "確認款項後開始製作，3個工作日內完成並提供快遞單號，運送時間另計。",
           ...(merchant ? [`客戶：${row.customer_name}`, `Email：${row.customer_email}`, `電話：${row.customer_phone}`, `地址：${row.postcode} ${row.suburb}${row.state}${row.street_address}`, `備註：${row.note || "無"}`] : ["如需更正收件資料，請回覆本信並註明訂單編號。"]),
@@ -588,7 +681,7 @@ export async function retryPaidCandleEmails() {
           ...(merchant ? [`Customer: ${row.customer_name}`, `Email: ${row.customer_email}`, `Phone: ${row.customer_phone}`, `Address: ${row.street_address}, ${row.suburb}, ${row.state} ${row.postcode}`, `Note: ${row.note || "None"}`] : ["Reply to this email with your order number if you need to correct your delivery details."]),
         ].join("\n");
         const sent = await sendOrderEmail(merchant ? notifyAddress() : row.customer_email,
-          market === "TW" ? `ROKA IZUMI｜付款成功 ${row.id}` : `ROKA IZUMI | Payment confirmed ${row.id}`,
+          market === "JP" ? `ROKA IZUMI｜お支払い完了 ${row.id}` : market === "TW" ? `ROKA IZUMI｜付款成功 ${row.id}` : `ROKA IZUMI | Payment confirmed ${row.id}`,
           text, `${row.id}-paid-${mail.kind}`);
         if (sent) await db.execute("UPDATE candle_paid_emails SET sent_at = UTC_TIMESTAMP() WHERE order_id = ? AND kind = ? AND sent_at IS NULL", [row.id, mail.kind]);
       }
@@ -602,67 +695,48 @@ const notificationTimer = setInterval(retryEmails, 10 * 60 * 1000);
 notificationTimer.unref();
 setTimeout(retryEmails, 15_000).unref();
 
-// 澳洲限定配送：各州／領地對應的郵遞區號區間（澳洲郵政公開區間）。
-const AU_POSTCODE_RANGES: Record<string, [number, number][]> = {
-  NSW: [[1000, 2599], [2619, 2899], [2921, 2999]],
-  ACT: [[2600, 2618], [2900, 2920]],
-  VIC: [[3000, 3999], [8000, 8999]],
-  QLD: [[4000, 4999], [9000, 9999]],
-  SA: [[5000, 5999]],
-  WA: [[6000, 6999]],
-  TAS: [[7000, 7999]],
-  NT: [[800, 999]],
-};
-const postcodeMatchesState = (state: string, postcode: string): boolean => {
-  const ranges = AU_POSTCODE_RANGES[state.toUpperCase()];
-  if (!ranges) return false;
-  const value = Number.parseInt(postcode, 10);
-  return ranges.some(([low, high]) => value >= low && value <= high);
-};
-// 海外地址攔截：只查強訊號詞，避免誤傷澳洲本地地名——
-// 街道欄查國家詞（澳洲有 London Road 這類路名，所以街道不查 London）；
-// 城市欄再加上 London 本身（澳洲沒有叫 London 的城市；Londonderry 是雪梨郊區，詞邊界不會誤傷；
-// Scotland Island 同理不在城市攔截詞內）。
-const hasWholeTerm = (text: string, terms: string[]): boolean =>
-  terms.some(term => new RegExp(`\\b${term}\\b`, "i").test(text));
-const OVERSEAS_STREET_TERMS = ["united kingdom", "great britain", "northern ireland", "uk"];
-const OVERSEAS_SUBURB_TERMS = [...OVERSEAS_STREET_TERMS, "england", "london"];
-const looksOverseas = (street: string, suburb: string): boolean =>
-  hasWholeTerm(street, OVERSEAS_STREET_TERMS) || hasWholeTerm(suburb, OVERSEAS_SUBURB_TERMS);
+const JP_PREFECTURES = new Set(["北海道","青森県","岩手県","宮城県","秋田県","山形県","福島県","茨城県","栃木県","群馬県","埼玉県","千葉県","東京都","神奈川県","新潟県","富山県","石川県","福井県","山梨県","長野県","岐阜県","静岡県","愛知県","三重県","滋賀県","京都府","大阪府","兵庫県","奈良県","和歌山県","鳥取県","島根県","岡山県","広島県","山口県","徳島県","香川県","愛媛県","高知県","福岡県","佐賀県","長崎県","熊本県","大分県","宮崎県","鹿児島県","沖縄県"]);
 
+// 日本向け注文：31種単品のみ、各¥1,999税込。金額は必ずサーバー側で計算する。
 router.post("/", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  if (req.get("content-type")?.split(";")[0] !== "application/json") return res.status(415).json({ error: "Invalid request." });
+  if (req.get("content-type")?.split(";")[0] !== "application/json") return res.status(415).json({ error: "リクエスト形式が正しくありません。" });
   const origin = req.get("origin");
-  if (origin && origin !== `${req.protocol}://${req.get("host")}` && origin !== `https://${req.get("host")}`) return res.status(403).json({ error: "Invalid request origin." });
-  if (Number(req.get("content-length")) > 8000 || JSON.stringify(req.body ?? {}).length > 8000) return res.status(413).json({ error: "Order is too long." });
+  if (origin && origin !== `${req.protocol}://${req.get("host")}` && origin !== `https://${req.get("host")}`) return res.status(403).json({ error: "リクエストを確認できませんでした。" });
+  if (Number(req.get("content-length")) > 12000 || JSON.stringify(req.body ?? {}).length > 12000) return res.status(413).json({ error: "注文内容が長すぎます。" });
   const body = req.body;
-  if (!body || typeof body !== "object" || Array.isArray(body) || body.company) return res.status(400).json({ error: "Invalid order." });
+  if (!body || typeof body !== "object" || Array.isArray(body) || body.company) return res.status(400).json({ error: "注文内容が正しくありません。" });
   const name = field(body.name, 100), email = field(body.email, 150), phone = field(body.phone, 50);
-  const street = field(body.street, 200), suburb = field(body.suburb, 100), state = field(body.state, 100), postcode = field(body.postcode, 12);
+  const street = field(body.street, 200), city = field(body.city, 100), prefecture = field(body.prefecture, 20);
+  const postcodeRaw = field(body.postcode, 12);
+  const postcode = postcodeRaw ? postcodeRaw.replace(/-/g, "") : null;
   const note = body.note === "" || body.note === undefined ? "" : field(body.note, 1000);
-  if (body.paymentMethod !== undefined && !["card", "paypal", "bank_transfer"].includes(body.paymentMethod)) return res.status(400).json({ error: "Please choose an available payment method." });
-  const paymentMethod = parsePaymentMethod(body.paymentMethod);
-  const items = body.items;
+  if (body.paymentMethod !== "card" && body.paymentMethod !== "paypal") return res.status(400).json({ error: "お支払い方法を選択してください。" });
+  const paymentMethod = body.paymentMethod as "card" | "paypal";
+  // カート検証：商品ID・数量・香り（必須）。同じ商品＋香りは合算する。
+  const merged = new Map<string, JpCartLine>();
+  let cartValid = Array.isArray(body.items) && body.items.length >= 1 && body.items.length <= 62;
+  if (cartValid) {
+    for (const raw of body.items) {
+      if (!raw || typeof raw !== "object" || !Number.isInteger(raw.id) || !(raw.id in JP_PRODUCTS)
+        || !Number.isInteger(raw.qty) || raw.qty < 1 || raw.qty > 10 || !JP_SCENTS.includes(raw.scent)) { cartValid = false; break; }
+      const key = `${raw.id}|${raw.scent}`;
+      const line = merged.get(key) || { id: raw.id, qty: 0, scent: raw.scent };
+      line.qty += raw.qty;
+      if (line.qty > 10) { cartValid = false; break; }
+      merged.set(key, line);
+    }
+  }
+  const cartLines = Array.from(merged.values()).sort((a, b) => a.id - b.id || a.scent.localeCompare(b.scent, "ja"));
+  const totals = jpTotals(cartLines);
+  if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !phone || !/^\+?[\d\-() ]{9,20}$/.test(phone)
+    || !street || !city || !prefecture || !JP_PREFECTURES.has(prefecture) || !/^\d{7}$/.test(postcode ?? "")
+    || note === null || !cartValid || totals.count < 1 || totals.count > 30) {
+    return res.status(400).json({ error: "商品・香りとお届け先情報をご確認ください。配送先は日本国内のみです。" });
+  }
+  if (!onlinePaymentAvailable(paymentMethod)) return res.status(503).json({ error: "このお支払い方法は現在ご利用いただけません。別のお支払い方法をお選びください。" });
   const db = database();
-  if (!db) return res.status(503).json({ error: "Orders are temporarily unavailable. Please try again later." });
-  const activeIds = await refreshCatalog(db);
-  const allowed = activeIds.size ? activeIds : fallbackAllowed;
-  if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !phone || !street || !suburb || !state || !["ACT", "NSW", "NT", "QLD", "SA", "TAS", "VIC", "WA"].includes(state.toUpperCase()) || !/^\d{4}$/.test(postcode ?? "") || note === null || body.importConfirmed !== "on" || !Array.isArray(items) || items.length !== 5 || !items.every((n: unknown) => Number.isInteger(n) && allowed.has(n as number)) || new Set(items).size !== 5) {
-    return res.status(400).json({ error: "Please check your five designs and all required delivery details." });
-  }
-  // 澳洲限定：先檢查配送範圍並給買家明確原因，通過後才檢查付款方式可用性。
-  if (body.country !== undefined && !["AU", "Australia"].includes(String(body.country).trim())) {
-    return res.status(400).json({ error: "We deliver to Australia only. For delivery to another country, please email rokaizumi@gmail.com for a shipping quote instead of ordering here." });
-  }
-  if (looksOverseas(street!, suburb!)) {
-    return res.status(400).json({ error: "That delivery address looks like it is outside Australia. We deliver to Australia only — for another country, please email rokaizumi@gmail.com for a shipping quote instead of ordering here." });
-  }
-  if (!postcodeMatchesState(state!, postcode!)) {
-    return res.status(400).json({ error: "That postcode does not match the selected state. Please check your Australian delivery address." });
-  }
-  if (!onlinePaymentAvailable(paymentMethod)) return res.status(503).json({ error: "This payment method is temporarily unavailable. Please choose another payment method." });
-  const orderAmount = (await candlePrices(db)).aud;
+  if (!db) return res.status(503).json({ error: "現在注文を受け付けられません。時間をおいて再度お試しください。" });
   const id = `RI-${randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
   try {
     await db.query(`CREATE TABLE IF NOT EXISTS candle_orders (
@@ -671,26 +745,30 @@ router.post("/", async (req, res) => {
       street_address varchar(200) NOT NULL, suburb varchar(100) NOT NULL,
       state varchar(100) NOT NULL, postcode varchar(12) NOT NULL,
       items json NOT NULL, note text NOT NULL, status varchar(32) NOT NULL,
-      payment_method varchar(32) NOT NULL DEFAULT 'bank_transfer', stripe_session_id varchar(255) NULL
+      payment_method varchar(32) NOT NULL DEFAULT 'bank_transfer', stripe_session_id varchar(255) NULL,
+      market varchar(2) NOT NULL DEFAULT 'AU'
     )`);
     try { await db.query("ALTER TABLE candle_orders ADD COLUMN payment_method varchar(32) NOT NULL DEFAULT 'bank_transfer'"); } catch { /* existing column */ }
     try { await db.query("ALTER TABLE candle_orders ADD COLUMN stripe_session_id varchar(255) NULL"); } catch { /* existing column */ }
-    await db.execute("INSERT INTO candle_orders (id,created_at,customer_name,customer_email,customer_phone,street_address,suburb,state,postcode,items,note,payment_method,status) VALUES (?,UTC_TIMESTAMP(),?,?,?,?,?,?,?,?,?,?,?)", [id, name, email, phone, street, suburb, state, postcode, JSON.stringify(items), note, paymentMethod, "awaiting_payment"]);
-    const order: CandleOrder = { id, name, email, phone, street, suburb, state, postcode: postcode!, items, note: note!, market: "AU", paymentMethod, amount: orderAmount };
+    await ensureCandleOrderMarketColumn(db);
+    const formattedPostcode = `${postcode!.slice(0, 3)}-${postcode!.slice(3)}`;
+    await db.execute("INSERT INTO candle_orders (id,created_at,customer_name,customer_email,customer_phone,street_address,suburb,state,postcode,items,note,payment_method,status,market) VALUES (?,UTC_TIMESTAMP(),?,?,?,?,?,?,?,?,?,?,?,?)",
+      [id, name, email, phone, street, city, prefecture, formattedPostcode, JSON.stringify(cartLines), note, paymentMethod, "awaiting_payment", "JP"]);
+    const order: CandleOrder = { id, name, email, phone, street, suburb: city, state: prefecture, postcode: formattedPostcode,
+      items: cartLines.map(l => l.id), cartLines, note: note!, market: "JP", paymentMethod,
+      amount: totals.total, subtotal: totals.subtotal, shipping: totals.shipping };
     let checkoutUrl: string | undefined;
-    let receiptToken: string | undefined;
     let checkoutError: string | undefined;
-    if (paymentMethod !== "bank_transfer") {
-      receiptToken = randomUUID();
-      try {
-        await ensureOnlinePaymentTable(db);
-        await db.execute("INSERT INTO candle_online_payments (order_id,market,method,amount_minor,currency,receipt_hash,created_at) VALUES (?,'AU',?,?,?, ?,UTC_TIMESTAMP())", [id, paymentMethod, Math.round(order.amount! * 100), "AUD", receiptHash(receiptToken)]);
-        checkoutUrl = await prepareOnlineCheckout(db, order, receiptToken);
-        order.checkoutUrl = checkoutUrl;
-      } catch {
-        // The order is already saved. Never tell the buyer to submit a duplicate.
-        checkoutError = "Your order is saved, but the payment page is temporarily unavailable. Save your order number and use the payment link to try again, or reply to your confirmation email. Do not place another order.";
-      }
+    const receiptToken = randomUUID();
+    try {
+      await ensureOnlinePaymentTable(db);
+      await db.execute("INSERT INTO candle_online_payments (order_id,market,method,amount_minor,currency,receipt_hash,created_at) VALUES (?,'JP',?,?,?, ?,UTC_TIMESTAMP())",
+        [id, paymentMethod, totals.total, "JPY", receiptHash(receiptToken)]);
+      checkoutUrl = await prepareOnlineCheckout(db, order, receiptToken);
+      order.checkoutUrl = checkoutUrl;
+    } catch {
+      // 注文は保存済み。二重注文を促さない。
+      checkoutError = "注文を受け付けましたが、決済ページを一時的に開けません。注文番号を保存し、確認メールのリンクから再度お試しいただくか、メールにご返信ください。再度注文しないでください。";
     }
     let customerEmailQueued = false;
     try {
@@ -705,10 +783,11 @@ router.post("/", async (req, res) => {
     if (notificationSent) {
       try { await recordNotification(id); } catch (error) { console.error("Could not record candle notification", error); }
     }
-    return res.status(201).json({ orderNumber: id, notificationSent, customerEmailSent, checkoutUrl, receiptToken, checkoutError, payment: { ...audPayment, amount: orderAmount, method: paymentMethod, reference: id, status: "awaiting_payment" } });
+    return res.status(201).json({ orderNumber: id, notificationSent, customerEmailSent, checkoutUrl, receiptToken, checkoutError,
+      payment: { method: paymentMethod, currency: "JPY", amount: totals.total, subtotal: totals.subtotal, shipping: totals.shipping, reference: id, status: "awaiting_payment" } });
   } catch (error) {
     console.error("Could not save candle order", error);
-    return res.status(503).json({ error: "Orders are temporarily unavailable. Please try again later." });
+    return res.status(503).json({ error: "現在注文を受け付けられません。時間をおいて再度お試しください。" });
   }
 });
 
@@ -796,7 +875,7 @@ router.post("/tw", async (req, res) => {
 export async function markCandleOrderPaidByStripeSessionId(session: Stripe.Checkout.Session) {
   if (!session.metadata?.candleOrderId) return;
   const market = session.metadata.candleMarket;
-  if (market !== "AU" && market !== "TW") throw new Error("Invalid candle market");
+  if (market !== "AU" && market !== "TW" && market !== "JP") throw new Error("Invalid candle market");
   const price = candlePrice(market);
   if (session.payment_status !== "paid" || session.currency !== price.currency || !Number.isSafeInteger(session.amount_total) || session.amount_total! <= 0)
     throw new Error("Candle payment amount or status mismatch");
@@ -804,7 +883,7 @@ export async function markCandleOrderPaidByStripeSessionId(session: Stripe.Check
   if (!db) throw new Error("Candle database unavailable");
   const payment = await onlinePayment(db, session.metadata.candleOrderId);
   // New checkout amounts are immutable; later catalog price edits cannot invalidate a paid order.
-  const expectedAmount = payment ? Number(payment.amount_minor) : price.amount * 100;
+  const expectedAmount = payment ? Number(payment.amount_minor) : price.currency === "jpy" ? price.amount : price.amount * 100;
   if (session.amount_total !== expectedAmount || (payment && (payment.method !== "card" || payment.provider_id !== session.id || payment.currency.toLowerCase() !== session.currency)))
     throw new Error("Candle payment amount or status mismatch");
   const table = market === "TW" ? "candle_orders_tw" : "candle_orders";

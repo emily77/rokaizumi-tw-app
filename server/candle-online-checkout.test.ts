@@ -55,15 +55,15 @@ const receipt = "12345678-1234-4123-8123-123456789abc";
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 const orderInput = {
-  name: "Test Buyer",
+  name: "テスト購入者",
   email: "test@example.invalid",
-  phone: "0400000000",
-  street: "1 Example Street",
-  suburb: "Sydney",
-  state: "NSW",
-  postcode: "2000",
-  items: [1, 2, 3, 5, 7],
-  importConfirmed: "on",
+  phone: "090-0000-0000",
+  street: "西中島6-10-1",
+  city: "大阪市淀川区",
+  prefecture: "大阪府",
+  postcode: "532-0011",
+  items: [{ id: 1, qty: 1, scent: "スズラン" }],
+  market: "JP",
 };
 let payment: Record<string, any>;
 let order: Record<string, any>;
@@ -201,13 +201,13 @@ function enableStripe() {
   vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_mock");
 }
 
-describe("AU online checkout integrity, isolated mocked providers", () => {
+describe("JP online checkout integrity, isolated mocked providers", () => {
   it("advertises unavailable providers and rejects them before inserting orders", async () => {
     mock.paypalConfigured.mockReturnValue(false);
     expect((await request("/orders/payment-methods")).data).toEqual({
       card: false,
       paypal: false,
-      bank_transfer: true,
+      bank_transfer: false,
     });
     for (const paymentMethod of ["paypal", "card"]) {
       expect(
@@ -231,8 +231,10 @@ describe("AU online checkout integrity, isolated mocked providers", () => {
       expect(data.payment).toMatchObject({
         method: paymentMethod,
         status: "awaiting_payment",
-        amount: 99,
-        currency: "AUD",
+        amount: 2849,
+        subtotal: 1999,
+        shipping: 850,
+        currency: "JPY",
       });
       const snapshot = mock.execute.mock.calls.find(([sql]) =>
         sql.startsWith("INSERT INTO candle_online_payments")
@@ -240,16 +242,16 @@ describe("AU online checkout integrity, isolated mocked providers", () => {
       expect(snapshot?.[1]).toEqual([
         data.orderNumber,
         paymentMethod,
-        9900,
-        "AUD",
+        2849,
+        "JPY",
         hash(data.receiptToken),
       ]);
       if (paymentMethod === "paypal") {
         expect(data.checkoutUrl).toContain("www.sandbox.paypal.com");
         expect(mock.createPayPalCheckout).toHaveBeenCalledWith({
           orderId: data.orderNumber,
-          amount: 99,
-          currency: "AUD",
+          amount: 2849,
+          currency: "JPY",
           returnUrl: `https://shop.example/candles/?payment=paypal&order=${data.orderNumber}&receipt=${data.receiptToken}`,
           cancelUrl: `https://shop.example/candles/?payment=cancelled&order=${data.orderNumber}&receipt=${data.receiptToken}`,
         });
@@ -257,12 +259,16 @@ describe("AU online checkout integrity, isolated mocked providers", () => {
         expect(data.checkoutUrl).toContain("checkout.stripe.com");
         const [checkout, options] = mock.stripeCreate.mock.calls[0];
         expect(checkout.line_items[0].price_data).toMatchObject({
-          currency: "aud",
-          unit_amount: 9900,
+          currency: "jpy",
+          unit_amount: 1999,
+        });
+        expect(checkout.line_items[1].price_data).toMatchObject({
+          currency: "jpy",
+          unit_amount: 850,
         });
         expect(checkout.metadata).toEqual({
           candleOrderId: data.orderNumber,
-          candleMarket: "AU",
+          candleMarket: "JP",
         });
         expect(checkout.success_url).toBe(
           `https://shop.example/candles/?payment=success&order=${data.orderNumber}&receipt=${data.receiptToken}`
@@ -285,7 +291,7 @@ describe("AU online checkout integrity, isolated mocked providers", () => {
       mock.stripeCreate.mockRejectedValue(new Error("provider unavailable"));
       const result = await request("/orders", { ...orderInput, paymentMethod });
       expect(result.status).toBe(201);
-      expect(result.data.checkoutError).toContain("Do not place another order");
+      expect(result.data.checkoutError).toContain("再度注文しないでください");
       expect(result.data.checkoutUrl).toBeUndefined();
       expect(result.data.receiptToken).toBeTruthy();
       expect(
@@ -468,7 +474,7 @@ describe("AU online checkout integrity, isolated mocked providers", () => {
     expect((await request("/orders/payment-methods")).data).toEqual({
       card: false,
       paypal: false,
-      bank_transfer: true,
+      bank_transfer: false,
     });
     for (const paymentMethod of ["card", "paypal"]) {
       expect(
@@ -488,7 +494,7 @@ describe("AU online checkout integrity, isolated mocked providers", () => {
     expect((await request("/orders/payment-methods")).data).toEqual({
       card: true,
       paypal: true,
-      bank_transfer: true,
+      bank_transfer: false,
     });
     expect(mock.stripeCreate).not.toHaveBeenCalled();
     expect(mock.createPayPalCheckout).not.toHaveBeenCalled();

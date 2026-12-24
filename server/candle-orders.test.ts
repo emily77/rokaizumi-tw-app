@@ -3,6 +3,14 @@ import express from "express";
 import net from "node:net";
 
 vi.mock("./_core/sdk", () => ({ sdk: { authenticateRequest: vi.fn() } }));
+vi.mock("stripe", () => ({
+  default: class {
+    checkout = { sessions: {
+      create: async () => ({ id: "cs_test_jp", url: "https://checkout.stripe.com/c/pay/cs_test_jp" }),
+      retrieve: async () => ({ id: "cs_test_jp", payment_status: "unpaid" }),
+    } };
+  },
+}));
 
 // 假 SMTP 伺服器：只做最少的 ESMTP 對話，把 DATA 收到的信存下來驗證。
 const delivered: string[] = [];
@@ -66,13 +74,30 @@ let port = 0;
 let server: ReturnType<express.Express["listen"]>;
 
 const order = {
+  name: "テスト客人",
+  email: "customer@example.com",
+  phone: "090-0000-0000",
+  street: "西中島6-10-1",
+  city: "大阪市淀川区",
+  prefecture: "大阪府",
+  postcode: "532-0011",
+  note: "自動テスト",
+  market: "JP",
+  paymentMethod: "card",
+  items: [
+    { id: 1, qty: 1, scent: "スズラン" },
+    { id: 2, qty: 1, scent: "レモン" },
+    { id: 3, qty: 1, scent: "マグノリア" },
+  ],
+};
+const twOrder = {
   name: "測試客人",
   email: "customer@example.com",
-  phone: "+61400000000",
+  phone: "0912345678",
   street: "1 Test Street",
-  suburb: "Sydney",
-  state: "NSW",
-  postcode: "2000",
+  suburb: "台北市",
+  state: "中正區",
+  postcode: "100",
   note: "自動測試",
   importConfirmed: "on",
   items: [1, 2, 3, 5, 7],
@@ -90,6 +115,8 @@ beforeAll(async () => {
   process.env.EMAIL_FROM = "ROKA IZUMI <sender@example.com>";
   process.env.CANDLE_ORDER_NOTIFY_EMAIL = "owner@example.com";
   delete process.env.RESEND_API_KEY;
+  process.env.STRIPE_SECRET_KEY = "sk_test_mock";
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_mock";
 
   const { default: candleOrdersRouter } = await import("./candle-orders");
   const app = express();
@@ -130,6 +157,19 @@ function decodeQuotedPrintable(input: string) {
   return Buffer.from(bytes).toString("utf8");
 }
 
+// 日文信件可能是 base64 編碼，一併解碼後再驗證內容。
+function decodeMail(input: string) {
+  const parts: string[] = [];
+  let block: string[] = [];
+  const flush = () => { if (block.length) { try { parts.push(Buffer.from(block.join(""), "base64").toString("utf8")); } catch { /* ignore */ } block = []; } };
+  for (const line of input.split(/\r?\n/)) {
+    if (/^[A-Za-z0-9+/=]{40,}$/.test(line.trim())) block.push(line.trim());
+    else flush();
+  }
+  flush();
+  return decodeQuotedPrintable(input) + "\n" + parts.join("\n");
+}
+
 function decodeEncodedWords(input: string) {
   return input.replace(/=\?([^?]+)\?([QBqb])\?([^?]*)\?=/g, (_match, _charset, encoding: string, data: string) =>
     encoding.toUpperCase() === "B"
@@ -145,33 +185,35 @@ describe("蠟燭訂單通知信", () => {
 
     expect(response.status).toBe(201);
     expect(body.notificationSent).toBe(true);
+    // 3点：商品¥5,997、¥5,000以上で送料無料
     expect(body.payment).toEqual({
-      method: "bank_transfer", currency: "AUD", amount: 99, shipping: 0,
-      bank: { accountHolder: "ろかいずみ合同会社", bsb: "774-001", accountNumber: "250413129", bankName: "Wise Australia Pty Ltd" },
+      method: "card", currency: "JPY", amount: 5997, subtotal: 5997, shipping: 0,
       reference: body.orderNumber, status: "awaiting_payment",
     });
-    expect(savedOrders[0].at(-1)).toBe("awaiting_payment");
+    expect(body.checkoutUrl).toContain("checkout.stripe.com");
+    expect(savedOrders[0].at(-2)).toBe("awaiting_payment");
+    expect(savedOrders[0].at(-1)).toBe("JP");
 
     expect(body.customerEmailSent).toBe(true);
     expect(delivered).toHaveLength(2);
     const mail = delivered.find(mail => /^To: owner@example.com$/m.test(mail))!;
     const [headers, ...bodyParts] = mail.split(/\r?\n\r?\n/);
-    const text = decodeQuotedPrintable(bodyParts.join("\n\n"));
+    const text = decodeMail(mail);
     const compact = text.replace(/\s+/g, "");
 
     expect(mail).toContain("To: owner@example.com");
     expect(mail).toContain("From: ROKA IZUMI <sender@example.com>");
     expect(decodeEncodedWords(headers)).toContain(body.orderNumber);
     expect(compact).toContain("customer@example.com");
-    expect(compact).toContain("1TestStreet,Sydney,NSW2000");
-    expect(compact).toContain("RZ-C001,RZ-C002,RZ-C003,RZ-C005,RZ-C007");
-    expect(compact).toContain("澳洲A$99");
-    expect(compact).toContain("等待銀行轉帳");
-    expect(compact).toContain(`轉帳附言：${body.orderNumber}`);
+    expect(compact).toContain("大阪府大阪市淀川区西中島6-10-1");
+    expect(compact).toContain("RZ-C001");
+    expect(compact).toContain("スズラン");
+    expect(compact).toContain("合計¥5,997");
+    expect(compact).toContain("等待Stripe信用卡付款");
     const customerMail = delivered.find(mail => mail.includes("To: customer@example.com"))!;
-    const decoded = decodeQuotedPrintable(customerMail);
-    expect(decodeEncodedWords(customerMail)).toContain("awaiting payment");
-    for (const value of [body.orderNumber, "A$99.00", "774-001", "250413129", "ろかいずみ合同会社", "RZ-C001", "Elephant", "Golden Retriever Pair", "1 Test Street", "3 business days", "No Wise account is needed", "not a payment receipt"]) expect(decoded).toContain(value);
+    const decoded = decodeMail(customerMail);
+    expect(decodeEncodedWords(customerMail.replace(/\r?\n[ \t]+/g, " ")).replace(/\s+/g, "")).toContain("お支払い確認待ち");
+    for (const value of [body.orderNumber, "¥5,997", "送料：無料", "RZ-C001", "親子ぞうのキャンドル", "香り：スズラン", "3営業日", "領収書ではありません"]) expect(decoded).toContain(value);
     expect(customerMail).toContain("Reply-To: owner@example.com");
     expect(customerMail).toContain("Content-Type: multipart/alternative");
     expect(dbWrites.some(write => write.sql.startsWith("UPDATE candle_customer_emails") && write.values[0] === body.orderNumber)).toBe(true);
@@ -190,8 +232,8 @@ describe("蠟燭訂單通知信", () => {
     expect(dbWrites.some(write => write.sql.startsWith("UPDATE candle_customer_emails") && write.values[0] === body.orderNumber)).toBe(false);
     rejectedRecipients.clear();
     pendingCustomerRows.push({ id: body.orderNumber, customer_name: order.name, customer_email: order.email,
-      customer_phone: order.phone, street_address: order.street, suburb: order.suburb, state: order.state,
-      postcode: order.postcode, items: JSON.stringify(order.items), note: order.note });
+      customer_phone: order.phone, street_address: order.street, suburb: order.city, state: order.prefecture,
+      postcode: order.postcode, items: JSON.stringify(order.items), note: order.note, market: "JP", payment_method: "card" });
     const { retryPendingCustomerEmails } = await import("./candle-orders");
     await retryPendingCustomerEmails();
     expect(delivered).toHaveLength(before + 2);
@@ -204,13 +246,13 @@ describe("蠟燭訂單通知信", () => {
     const before = delivered.length;
     const response = await fetch(`http://127.0.0.1:${port}/api/candles/orders`, {
       method: "POST", headers: {"content-type": "application/json"},
-      body: JSON.stringify({...order, name: '<img src=x onerror="bad">', items: [1, 2, 20, 29, 30]}),
+      body: JSON.stringify({...order, name: '<img src=x onerror="bad">', items: [{id: 26, qty: 1, scent: "レモン"}, {id: 29, qty: 1, scent: "シトラス"}, {id: 30, qty: 1, scent: "マグノリア"}]}),
     });
     expect(response.status).toBe(201);
-    const decoded = decodeQuotedPrintable(delivered.slice(before).find(mail => mail.includes("To: customer@example.com"))!);
+    const decoded = decodeMail(delivered.slice(before).find(mail => mail.includes("To: customer@example.com"))!);
     expect(decoded).toContain("RZ-C026");
-    expect(decoded).toContain("Knitted Mitten + Yarn Ball (1 of each)");
-    expect(decoded).toContain("Rose Ball (1 candle · random colour)");
+    expect(decoded).toContain("ニットミトンと毛糸玉のキャンドル");
+    expect(decoded).toContain("バラの花球キャンドル");
     expect(decoded).toContain("&lt;img src=x onerror=&quot;bad&quot;&gt;");
   });
 
@@ -218,7 +260,7 @@ describe("蠟燭訂單通知信", () => {
     const before = delivered.length;
     const response = await fetch(`http://127.0.0.1:${port}/api/candles/orders/tw`, {
       method: "POST", headers: {"content-type": "application/json"},
-      body: JSON.stringify({...order, market: "TW", city: "台北市", region: "中正區", postcode: "100", phone: "0912345678"}),
+      body: JSON.stringify({...twOrder, market: "TW", city: "台北市", region: "中正區", postcode: "100", phone: "0912345678"}),
     });
     const body = await response.json();
     expect(response.status).toBe(201);
@@ -234,7 +276,7 @@ describe("蠟燭訂單通知信", () => {
     expect(decodeEncodedWords(mail.replace(/\r?\n[ \t]+/g, " ")).replace(/\s+/g, "")).toContain("尚待付款");
     expect(dbWrites.some(w => w.sql.startsWith("UPDATE candle_customer_emails") && w.values[0] === body.orderNumber)).toBe(true);
     const { customerConfirmationText } = await import("./candle-orders");
-    const text = customerConfirmationText({id: body.orderNumber, ...order, market: "TW"}, "card");
+    const text = customerConfirmationText({id: body.orderNumber, ...twOrder, market: "TW"}, "card");
     expect(text).toContain("Stripe");
     expect(text).not.toContain("另以 Email 提供付款資料");
   });
@@ -271,7 +313,7 @@ describe("蠟燭訂單通知信", () => {
     paidMailRows.length = 0;
   });
 
-  it("寄信不可用時，訂單仍保存並回傳轉帳資料", async () => {
+  it("寄信不可用時，訂單仍保存並回傳決済資料", async () => {
     delete process.env.SMTP_HOST;
     delete process.env.SMTP_USER;
     delete process.env.SMTP_PASS;
@@ -287,9 +329,17 @@ describe("蠟燭訂單通知信", () => {
     expect(body.payment.reference).toBe(body.orderNumber);
     expect(delivered).toHaveLength(before);
   });
-  it("拒絕非四位澳洲郵遞區號與重複商品，不會存單", async () => {
+  it("拒絕錯誤郵編・香りなし・未知商品・数量0，不會存單", async () => {
     const count = savedOrders.length;
-    for (const invalid of [{ ...order, postcode: "200" }, { ...order, items: [1, 1, 3, 5, 7] }]) {
+    const invalids = [
+      { ...order, postcode: "532-001" },
+      { ...order, items: [{ id: 1, qty: 1 }] },
+      { ...order, items: [{ id: 99, qty: 1, scent: "レモン" }] },
+      { ...order, items: [{ id: 1, qty: 0, scent: "レモン" }] },
+      { ...order, prefecture: "NSW" },
+      { ...order, paymentMethod: "bank_transfer" },
+    ];
+    for (const invalid of invalids) {
       const response = await fetch(`http://127.0.0.1:${port}/api/candles/orders`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(invalid),
       });
@@ -297,40 +347,15 @@ describe("蠟燭訂單通知信", () => {
     }
     expect(savedOrders).toHaveLength(count);
   });
-  it("澳洲限定：州與郵遞區號對不上、海外地名、非澳洲國家欄一律拒絕，不會存單", async () => {
-    const count = savedOrders.length;
-    const invalidOrders = [
-      { ...order, state: "NSW", postcode: "3000" },
-      { ...order, state: "VIC", postcode: "2000" },
-      { ...order, suburb: "London", street: "10 Downing Street", state: "NSW", postcode: "2000" },
-      { ...order, street: "1 High Street, United Kingdom" },
-      { ...order, country: "GB" },
-      { ...order, country: "United Kingdom" },
-    ];
-    for (const invalid of invalidOrders) {
+  it("1点は¥1,999＋送料¥850＝¥2,849、2点は送料あり、3点で送料無料", async () => {
+    for (const [qty, amount, shipping] of [[1, 2849, 850], [2, 4848, 850], [3, 5997, 0]] as const) {
       const response = await fetch(`http://127.0.0.1:${port}/api/candles/orders`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(invalid),
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...order, items: [{ id: 5, qty, scent: "シトラス" }] }),
       });
-      expect(response.status).toBe(400);
-    }
-    expect(savedOrders).toHaveLength(count);
-  });
-  it("澳洲限定：合法的州與郵編組合與相似地名不會被誤擋（通過地址驗證後才走到付款方式檢查）", async () => {
-    const validAddresses = [
-      { state: "NT", postcode: "0800", suburb: "Darwin" },
-      { state: "ACT", postcode: "2618" },
-      { state: "WA", postcode: "6798", suburb: "Christmas Island" },
-      { state: "NSW", postcode: "2753", suburb: "Londonderry" },
-      { state: "NSW", postcode: "2105", suburb: "Scotland Island" },
-      { state: "QLD", postcode: "4064", suburb: "Milton", street: "1 London Road" },
-      { country: "Australia" },
-    ];
-    for (const address of validAddresses) {
-      const response = await fetch(`http://127.0.0.1:${port}/api/candles/orders`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...order, ...address }),
-      });
-      expect(response.status).toBe(503);
+      const body = await response.json();
+      expect(response.status).toBe(201);
+      expect(body.payment).toMatchObject({ currency: "JPY", amount, shipping, subtotal: qty * 1999 });
     }
   });
-
 });

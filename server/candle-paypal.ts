@@ -142,21 +142,21 @@ async function orderRequest(
 export async function createPayPalCheckout(input: {
   orderId: string;
   amount: number;
-  currency: "AUD";
+  currency: "AUD" | "JPY";
   returnUrl: string;
   cancelUrl: string;
 }): Promise<{ id: string; url: string }> {
   const orderId = identifier(input.orderId);
   const cents = Math.round(input.amount * 100);
-  if (
-    input.currency !== "AUD" ||
-    !Number.isFinite(input.amount) ||
-    input.amount <= 0 ||
-    !Number.isSafeInteger(cents) ||
-    Math.abs(input.amount * 100 - cents) > 0.000001
-  ) {
+  // JPYは小数単位なし：整数の円のみ受け付ける。
+  const validAmount = input.currency === "JPY"
+    ? Number.isSafeInteger(input.amount) && input.amount > 0
+    : input.currency === "AUD" && Number.isFinite(input.amount) && input.amount > 0
+      && Number.isSafeInteger(cents) && Math.abs(input.amount * 100 - cents) <= 0.000001;
+  if (!validAmount) {
     throw new Error("Invalid PayPal amount");
   }
+  const amountValue = input.currency === "JPY" ? String(input.amount) : input.amount.toFixed(2);
   const config = configuration();
   const data = await orderRequest("", "POST", requestId("create", orderId), {
     intent: "CAPTURE",
@@ -165,7 +165,7 @@ export async function createPayPalCheckout(input: {
         reference_id: orderId,
         custom_id: orderId,
         invoice_id: orderId,
-        amount: { currency_code: "AUD", value: input.amount.toFixed(2) },
+        amount: { currency_code: input.currency, value: amountValue },
       },
     ],
     payment_source: {
