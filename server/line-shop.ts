@@ -107,6 +107,7 @@ const ROMND_FAUX_LASH_MIGRATION = "2026-11-16-romnd-faux-lash-name";
 const DONKI_WEEKLY_DELIST_MIGRATION = "2026-11-23-donki-weekly-delist";
 const DONKI_CYCLE1_DELIST_MIGRATION = "2026-12-01-donki-cycle1-delist";
 const DONKI_XMAS_TEXT_FIXES_MIGRATION = "2026-12-14-donki-xmas-text-fixes";
+const DONKI_XMAS_DELIST_MIGRATION = "2026-12-26-donki-xmas-delist";
 // 2026-11-12 唐吉訶德商品圖換成官方／原廠圖：新圖放在 -v2 檔名（舊網址
 // 有 7 天快取，同名覆寫客人短期內還是看到舊的傳單裁圖），這裡把資料庫
 // 兩層的 image 從舊路徑換到 -v2；目前值不等於舊路徑就不動（後台若已
@@ -2331,6 +2332,23 @@ async function runShopMigrations(db: Pool) {
               );
           }
         }
+      }
+    );
+
+    // 2026-12-26 唐吉訶德「1201号家電 クリスマスカタログ」到期下架：
+    // DON-13-024～065 共 42 件的特價期間已於 2026-12-25 結束。
+    // Dstyle 批次 DON-ES-016～066 的 saleEnd 為 2026-12-31，不在此列
+    // （由 2027-01-01 下架排程處理）。比照先前下架作法：
+    // active=FALSE、非刪除，資料完整保留，之後在後台重新上架即可；
+    // 種子目錄不動（開機 INSERT IGNORE 不會把已停用列改回上架）。
+    await onceWithLock(
+      conn,
+      "line_shop_donki_xmas_delist_2026_12_26",
+      DONKI_XMAS_DELIST_MIGRATION,
+      async () => {
+        await conn.execute(
+          "UPDATE line_shop_products SET active=FALSE WHERE id IN ('DON-13-024','DON-13-025','DON-13-026','DON-13-027','DON-13-028','DON-13-029','DON-13-030','DON-13-031','DON-13-032','DON-13-033','DON-13-034','DON-13-035','DON-13-036','DON-13-037','DON-13-038','DON-13-039','DON-13-040','DON-13-041','DON-13-042','DON-13-043','DON-13-044','DON-13-045','DON-13-046','DON-13-047','DON-13-048','DON-13-049','DON-13-050','DON-13-051','DON-13-052','DON-13-053','DON-13-054','DON-13-055','DON-13-056','DON-13-057','DON-13-058','DON-13-059','DON-13-060','DON-13-061','DON-13-062','DON-13-063','DON-13-064','DON-13-065')"
+        );
       }
     );
   } finally {
